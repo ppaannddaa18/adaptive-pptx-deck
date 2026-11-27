@@ -1,0 +1,170 @@
+{
+  "version": 1,
+  "description": "组件语义 → 版式节拍 → 效果候选。profile 管风格，本文件管编排；motion_spec.py 读取。",
+  "intra_order": ["container", "media", "canvas", "marker", "connector", "header", "body", "emphasis", "subtitle", "takeaway", "title"],
+  "intra_overrides": {
+    "kpis": ["container", "header", "body", "emphasis", "subtitle"],
+    "process": ["marker", "connector", "emphasis", "body"],
+    "steps": ["header", "marker", "connector", "emphasis", "body"],
+    "compare": ["container", "body", "connector", "header"],
+    "timeline": ["connector", "marker", "body", "subtitle"],
+    "split": ["media", "body", "container", "subtitle"]
+  },
+  "archetypes": {
+    "cover": {
+      "beats": [
+        {"names": ["a_bg"], "gap": 0},
+        {"names": ["k_kicker"], "gap": 100},
+        {"names": ["t_title"], "gap": 110},
+        {"classes": ["subtitle"], "gap": 40, "unit_gap": 50, "order": "tb"},
+        {"names": ["k_rule"], "gap": 90}
+      ]
+    },
+    "section": {
+      "beats": [
+        {"names": ["n_num"], "gap": 0},
+        {"names": ["t_title"], "gap": 120},
+        {"classes": ["subtitle"], "gap": 100, "unit_gap": 60},
+        {"names": ["k_rule"], "gap": 150}
+      ]
+    },
+    "agenda": {
+      "beats": [
+        {"names": ["k_kicker", "k_rule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"classes": ["emphasis", "body", "subtitle"], "gap": 90, "unit_gap": 70, "order": "idx"}
+      ]
+    },
+    "kpis": {
+      "beats": [
+        {"names": ["k_kicker", "k_rule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"classes": ["container", "header", "body", "emphasis", "subtitle"], "gap": 110, "unit_gap": 150, "order": "idx", "intra": 35}
+      ]
+    },
+    "split": {
+      "beats": [
+        {"names": ["k_kicker", "k_rule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"comps": ["fig", "cap"], "gap": 110, "unit_gap": 40},
+        {"classes": ["body"], "gap": 130, "unit_gap": 110, "order": "tb"},
+        {"names": ["r_callout", "b_call"], "gap": 180, "intra": 25}
+      ]
+    },
+    "process": {
+      "beats": [
+        {"names": ["k_kicker", "k_rule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"comps": ["link"], "gap": 80, "order": "lr"},
+        {"classes": ["marker", "emphasis", "body"], "gap": 80, "unit_gap": 110, "order": "idx"},
+        {"classes": ["takeaway"], "gap": 170, "intra": 25}
+      ]
+    },
+    "steps": {
+      "beats": [
+        {"names": ["k_kicker", "k_rule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"classes": ["marker", "header", "emphasis", "body"], "gap": 100, "unit_gap": 110, "order": "idx"},
+        {"classes": ["takeaway"], "gap": 160, "intra": 25}
+      ]
+    },
+    "compare": {
+      "beats": [
+        {"names": ["k_kicker", "k_rule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"comps": ["col", "head"], "gap": 110, "unit_gap": 80, "order": "lr"},
+        {"classes": ["body", "connector", "header"], "gap": 80, "unit_gap": 100, "order": "idx", "intra": 25},
+        {"classes": ["takeaway"], "gap": 160, "intra": 25}
+      ]
+    },
+    "timeline": {
+      "beats": [
+        {"names": ["k_kicker", "k_rule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"names": ["l_tl"], "gap": 90},
+        {"classes": ["marker", "connector", "body", "subtitle"], "gap": 80, "unit_gap": 110, "order": "idx"}
+      ]
+    },
+    "bullets": {
+      "beats": [
+        {"names": ["k_kicker", "k_rule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"classes": ["body"], "gap": 110, "unit_gap": 100, "order": "tb"},
+        {"classes": ["takeaway"], "gap": 170, "intra": 25}
+      ]
+    },
+    "closing": {
+      "beats": [
+        {"names": ["a_bg"], "gap": 0},
+        {"names": ["t_title"], "gap": 120},
+        {"classes": ["body"], "gap": 110, "unit_gap": 80, "order": "tb"},
+        {"comps": ["adv"], "gap": 110},
+        {"names": ["k_rule"], "gap": 140}
+      ]
+    }
+  },
+  "palettes": {
+    "restrained": {
+      "canvas": [{"effect": "Fade", "id": 10, "duration": 700}],      "header": [{"effect": "Wipe", "id": 22, "duration": 320, "from": "left"}, {"effect": "Fade", "id": 10, "duration": 280}],
+      "title": [{"effect": "RiseSmall", "id": 34, "duration": 440, "travel": 0.035}, {"effect": "Fade", "id": 10, "duration": 400}],
+      "subtitle": [{"effect": "Fade", "id": 10, "duration": 300}, {"effect": "Dissolve", "id": 9, "duration": 320}],
+      "container": [{"effect": "Fade", "id": 10, "duration": 320}, {"effect": "Dissolve", "id": 9, "duration": 360}],
+      "emphasis": [{"effect": "Zoom", "id": 23, "duration": 360}, {"effect": "Fade", "id": 10, "duration": 280}],
+      "body": [{"effect": "Fade", "id": 10, "duration": 300}, {"effect": "Dissolve", "id": 9, "duration": 320}, {"effect": "Wipe", "id": 22, "duration": 320, "from": "left"}],
+      "marker": [{"effect": "Zoom", "id": 23, "duration": 260}, {"effect": "Fade", "id": 10, "duration": 220}],
+      "connector": [{"effect": "Wipe", "id": 22, "duration": 320, "from": "auto"}, {"effect": "Stretch", "id": 17, "duration": 300, "from": "auto"}],
+      "media": [{"effect": "Fade", "id": 10, "duration": 450}, {"effect": "Dissolve", "id": 9, "duration": 420}],
+      "takeaway": [{"effect": "Fade", "id": 10, "duration": 320}, {"effect": "Zoom", "id": 23, "duration": 320}],
+      "furniture": [{"effect": "Fade", "id": 10, "duration": 200}]
+    },
+    "energetic": {
+      "canvas": [{"effect": "Fade", "id": 10, "duration": 600}],
+      "header": [{"effect": "Wipe", "id": 22, "duration": 280, "from": "left"}, {"effect": "Stretch", "id": 17, "duration": 260, "from": "auto"}],
+      "title": [{"effect": "RiseSmall", "id": 34, "duration": 500, "travel": 0.05}, {"effect": "Zoom", "id": 23, "duration": 480}],
+      "subtitle": [{"effect": "Fade", "id": 10, "duration": 280}, {"effect": "Dissolve", "id": 9, "duration": 300}],
+      "container": [{"effect": "Fade", "id": 10, "duration": 300}, {"effect": "Dissolve", "id": 9, "duration": 340}],
+      "emphasis": [{"effect": "Zoom", "id": 23, "duration": 400}, {"effect": "RiseSmall", "id": 34, "duration": 380, "travel": 0.05}],
+      "body": [{"effect": "Fade", "id": 10, "duration": 280}, {"effect": "Wipe", "id": 22, "duration": 300, "from": "left"}],
+      "marker": [{"effect": "Zoom", "id": 23, "duration": 260}, {"effect": "Fade", "id": 10, "duration": 220}],
+      "connector": [{"effect": "Wipe", "id": 22, "duration": 300, "from": "auto"}, {"effect": "Stretch", "id": 17, "duration": 280, "from": "auto"}],
+      "media": [{"effect": "Fade", "id": 10, "duration": 420}, {"effect": "Dissolve", "id": 9, "duration": 400}],
+      "takeaway": [{"effect": "Zoom", "id": 23, "duration": 340}, {"effect": "Fade", "id": 10, "duration": 300}],
+      "furniture": [{"effect": "Fade", "id": 10, "duration": 200}]
+    }
+  },
+  "component_palettes": {
+    "restrained": {
+      "row": [{"effect": "Wipe", "id": 22, "duration": 340, "from": "auto"}, {"effect": "Fade", "id": 10, "duration": 280}]
+    },
+    "energetic": {
+      "row": [{"effect": "Wipe", "id": 22, "duration": 320, "from": "auto"}, {"effect": "Fade", "id": 10, "duration": 260}]
+    }
+  },
+  "global": {
+    "intra_unit_ms": 30,
+    "beat_gap_default": 100,
+    "unit_gap_default": 90,
+    "unit_spread_max": 160,
+    "min_effect_ms": 120,
+    "rise_travel": 0.035,
+    "motion_budget_per_page": {"restrained": 2, "energetic": 3},
+    "displacement_effects": [2, 30, 31, 34],
+    "banned_effects": [2, 30, 31],
+    "no_motion_classes": ["container", "canvas", "media", "takeaway", "furniture"],
+    "fade_only_classes": ["container", "canvas", "media"],
+    "direction_defaults": {
+      "header": "left",
+      "body": "left",
+      "subtitle": "left",
+      "connector": "auto",
+      "media": "bottom"
+    },
+    "title_signature_classes": ["title"],
+    "title_signature_exclude_archetypes": ["cover", "section", "closing"],
+    "variant_classes": ["body", "subtitle", "container"],
+    "direction_ints": {
+      "Wipe": {"left": 2, "right": 4, "top": 3, "bottom": 1},
+      "Stretch": {"left": 4, "right": 2, "top": 1, "bottom": 3}
+    }
+  }
+}

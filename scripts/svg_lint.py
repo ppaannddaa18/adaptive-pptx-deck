@@ -1,0 +1,263 @@
+"""受控 SVG 静态门禁（对标 ppt-master 的 svg_quality_checker）。
+
+在进入 ``svg_to_dml.py`` 编译前对受控 SVG 做确定性检查：
+1. XML 合法性、根节点 ``<svg>``、合法正数 ``viewBox``；
+2. 禁止标签硬拦截（``foreignObject`` / ``script`` / ``mask`` / ``filter`` / ``fe*`` / ``animate*`` / ``style`` / ``iframe``）；
+3. 主题令牌未展开拦截（残留 ``{{...}}`` 或 ``var(--...)``）；
+4. 禁止外链图片 URL 与无文本整页位图伪装（≥85% 面积且 0 文本）；
+5. 路径 ``d`` 语法校验、极小字号拦截（<6pt 报错、<8pt 告警）；
+6. 显式 ``data-role`` 角色前缀合法性与唯一性校验；
+7. 越界元素拦截、左侧 Morph 进度轨净空告警、``#icon:`` 图标名校验。
+
+用法：
+  python scripts/svg_lint.py --svg page.svg [--theme swiss-modern] [--json report.json]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from typing import Any
+from xml.etree import ElementTree as ET
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import icon_kit  # noqa: E402
+import svg_to_dml  # noqa: E402
+
+FORBIDDEN_TAGS = frozenset({
+    "foreignObject",
+    "script",
+    "style",
+    "mask",
+    "filter",
+    "animate",
+    "animateTransform",
+    "animateMotion",
+    "set",
+    "iframe",
+    "video",
+    "audio",
+    "embed",
+    "object",
+})
+
+UNRESOLVED_BRACE_RE = re.compile(r"\{\{\s*[a-zA-Z0-9_]+\s*\}\}")
+UNRESOLVED_VAR_RE = re.compile(r"var\(\s*--[a-zA-Z0-9_-]+\s*\)")
+
+
+def lint_svg(
+    svg_text: str,
+    theme: dict[str, Any] | None = None,
+    *,
+    base_dir: str | None = None,
+) -> dict[str, Any]:
+    """校验受控 SVG 字符串，返回 ``{ok, errors, warnings, stats}``。"""
+    errors: list[str] = []
+    warnings: list[str] = []
+    stats = {"elements": 0, "texts": 0, "images": 0, "paths": 0, "icons": 0}
+
+    if not isinstance(svg_text, str) or not svg_text.strip():
+        return {"ok": False, "errors": ["SVG 内容为空"], "warnings": [], "stats": stats}
+
+    expanded = svg_to_dml.expand_theme_tokens(svg_text, theme) if theme else svg_text
+    if theme:
+        leftover_b = UNRESOLVED_BRACE_RE.findall(expanded)
+        leftover_v = UNRESOLVED_VAR_RE.findall(expanded)
+        if leftover_b or leftover_v:
+            errors.append(f"存在未解析的主题令牌：{sorted(set(leftover_b + leftover_v))[:6]}")
+
+    try:
+        root = ET.fromstring(expanded)
+    except ET.ParseError as exc:
+        return {"ok": False, "errors": [f"SVG XML 语法错误：{exc}"], "warnings": [], "stats": stats}
+
+    if svg_to_dml.strip_ns(root.tag) != "svg":
+        errors.append(f"根节点必须是 <svg>，实际是 <{svg_to_dml.strip_ns(root.tag)}>")
+        return {"ok": False, "errors": errors, "warnings": warnings, "stats": stats}
+
+    try:
+        vx, vy, vw, vh = svg_to_dml._parse_viewbox(root)
+    except ValueError as exc:
+        errors.append(str(exc))
+        vx, vy, vw, vh = 0.0, 0.0, 960.0, 540.0
+
+    vb_area = max(1.0, vw * vh)
+    seen_roles: set[str] = set()
+    large_image_area = 0.0
+
+    def _walk(node: ET.Element, mat: tuple[float, ...], inherited_fs: float, *, in_defs: bool = False) -> None:
+        nonlocal large_image_area
+        tag = svg_to_dml.strip_ns(node.tag)
+        if tag in FORBIDDEN_TAGS or tag.startswith("fe"):
+            errors.append(f"禁止使用的 SVG 标签：<{tag}>（见 references/svg-contract.md）")
+            return
+        if tag in ("defs", "symbol", "clipPath", "marker"):
+            # 必须穿透检查 <defs> 等容器的子节点，防止 <filter>/<fe*>/<mask>/<style>/<script> 绕过门禁
+            for ch in node:
+                _walk(ch, mat, inherited_fs, in_defs=True)
+            return
+        if tag in ("title", "desc", "metadata", "linearGradient", "radialGradient", "stop"):
+            return
+        if in_defs:
+            for ch in node:
+                _walk(ch, mat, inherited_fs, in_defs=True)
+            return
+
+        cur_mat = svg_to_dml.mat_mul(mat, svg_to_dml.parse_transform(node.get("transform")))
+        style = svg_to_dml.parse_style(node.get("style"))
+        raw_fs = style.get("font-size") or node.get("font-size")
+        cur_fs = svg_to_dml.parse_length(raw_fs, inherited_fs) if raw_fs is not None else inherited_fs
+
+        explicit_role = (node.get("data-role") or "").strip()
+        if explicit_role:
+            if not svg_to_dml.VALID_ROLE_NAME_RE.fullmatch(explicit_role):
+                errors.append(f"非法 data-role 命名：{explicit_role!r}（须满足 角色前缀_语义，如 r_card0）")
+            elif explicit_role in seen_roles:
+                errors.append(f"重复的 data-role：{explicit_role!r}（全页形状名必须唯一）")
+            else:
+                seen_roles.add(explicit_role)
+
+        if tag in ("svg", "g"):
+            for ch in node:
+                _walk(ch, cur_mat, cur_fs, in_defs=False)
+            return
+
+        stats["elements"] += 1
+        scale_f = svg_to_dml.mat_scale_factor(cur_mat)
+
+        if tag == "path":
+            stats["paths"] += 1
+            d = node.get("d") or ""
+            try:
+                subs = svg_to_dml.parse_svg_path(d)
+                _, (bx, by, bw, bh) = svg_to_dml._transform_subpaths(subs, cur_mat)
+                if bx + bw <= vx or by + bh <= vy or bx >= vx + vw or by >= vy + vh:
+                    errors.append(f"<path> 完全落在画布之外：({bx:.1f},{by:.1f},{bw:.1f},{bh:.1f})")
+            except ValueError as exc:
+                errors.append(f"<path> d 属性语法错误：{exc}")
+
+        elif tag == "rect":
+            x0 = svg_to_dml.parse_length(node.get("x"), 0.0)
+            y0 = svg_to_dml.parse_length(node.get("y"), 0.0)
+            rw = svg_to_dml.parse_length(node.get("width"), 0.0)
+            rh = svg_to_dml.parse_length(node.get("height"), 0.0)
+            if rw <= 0 or rh <= 0:
+                warnings.append(f"<rect> 宽高非正：w={rw}, h={rh}")
+                return
+            corners = [
+                svg_to_dml.apply_mat(cur_mat, x0, y0),
+                svg_to_dml.apply_mat(cur_mat, x0 + rw, y0),
+                svg_to_dml.apply_mat(cur_mat, x0 + rw, y0 + rh),
+                svg_to_dml.apply_mat(cur_mat, x0, y0 + rh),
+            ]
+            xs = [pt[0] for pt in corners]
+            ys = [pt[1] for pt in corners]
+            x_min, x_max = min(xs), max(xs)
+            y_min, y_max = min(ys), max(ys)
+            if x_max <= vx or y_max <= vy or x_min >= vx + vw or y_min >= vy + vh:
+                errors.append(f"<rect> 完全落在画布之外：({x_min:.1f},{y_min:.1f},{x_max - x_min:.1f},{y_max - y_min:.1f})")
+            area_r = ((x_max - x_min) * (y_max - y_min)) / vb_area
+            if area_r < 0.85 and x_min < vx + 8.0 and not explicit_role.startswith("a_"):
+                warnings.append(f"前景 <rect> 左边缘 x={x_min:.1f} 侵入左侧 Morph 进度轨净空（建议 >= 10）")
+
+        elif tag == "text":
+            stats["texts"] += 1
+            eff_fs = cur_fs * scale_f
+            if eff_fs < 6.0:
+                errors.append(f"<text> 字号过小（{eff_fs:.1f}pt < 6pt）")
+            elif eff_fs < 8.0:
+                warnings.append(f"<text> 字号偏小（{eff_fs:.1f}pt < 8pt）")
+            tx0 = svg_to_dml.parse_length(node.get("x"), 0.0)
+            ty0 = svg_to_dml.parse_length(node.get("y"), 0.0)
+            px, py = svg_to_dml.apply_mat(cur_mat, tx0, ty0)
+            if px < vx - vw * 0.2 or px > vx + vw * 1.2 or py < vy - vh * 0.2 or py > vy + vh * 1.2:
+                errors.append(f"<text> 坐标严重越界：({px:.1f},{py:.1f})")
+            elif px < vx + 8.0 and str(node.get("text-anchor") or "start").lower() == "start":
+                warnings.append(f"<text> 左边缘 x={px:.1f} 侵入左侧 Morph 进度轨净空（建议 >= 10）")
+
+        elif tag == "image":
+            stats["images"] += 1
+            href = (node.get(f"{{{svg_to_dml.XLINK_NS}}}href") or node.get("href") or "").strip()
+            if not href:
+                errors.append("<image> 缺少 href")
+            elif href.lower().startswith(("http://", "https://")):
+                errors.append(f"<image> 禁止外链 URL：{href[:60]}")
+            elif href.lower().startswith("data:"):
+                errors.append("<image> 禁止内联 data URI 位图（请使用本地素材或矢量图形）")
+            elif base_dir:
+                full = href if os.path.isabs(href) else os.path.normpath(os.path.join(base_dir, href))
+                if not os.path.isfile(full):
+                    errors.append(f"<image> 本地图片文件不存在：{full}")
+            iw = svg_to_dml.parse_length(node.get("width"), 0.0) * scale_f
+            ih = svg_to_dml.parse_length(node.get("height"), 0.0) * scale_f
+            large_image_area = max(large_image_area, (iw * ih) / vb_area)
+
+        elif tag == "use":
+            href = (node.get(f"{{{svg_to_dml.XLINK_NS}}}href") or node.get("href") or "").strip()
+            if href.startswith("#icon:"):
+                stats["icons"] += 1
+                icon_key = href[len("#icon:"):].strip()
+                if icon_kit.resolve_icon_name(icon_key) is None:
+                    errors.append(f"<use> 引用了未知内置图标：{icon_key!r}")
+
+    _walk(root, svg_to_dml.IDENTITY, 12.0)
+
+    if large_image_area >= 0.85 and stats["texts"] == 0:
+        errors.append("疑似整页位图伪装（大图面积占比 >= 85% 且无任何 <text> 节点），违反原生可编辑红线")
+    if stats["elements"] == 0:
+        errors.append("SVG 不包含任何可见图形元素")
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "stats": stats,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="受控 SVG 静态门禁（svg_lint）")
+    ap.add_argument("--svg", required=True, help="SVG 文件路径")
+    ap.add_argument("--theme", help="可选主题名或 theme.json 路径（用于展开主题令牌校验）")
+    ap.add_argument("--json", help="可选输出 JSON 报告路径")
+    args = ap.parse_args(argv)
+
+    if not os.path.isfile(args.svg):
+        print(f"[fail] SVG 文件不存在：{args.svg}", file=sys.stderr)
+        return 1
+
+    theme = None
+    if args.theme:
+        import build_deck
+        theme, _ = build_deck.resolve_theme(args.theme, os.path.dirname(os.path.abspath(args.svg)))
+
+    with open(args.svg, "r", encoding="utf-8-sig") as fh:
+        raw = fh.read()
+
+    report = lint_svg(raw, theme=theme, base_dir=os.path.dirname(os.path.abspath(args.svg)))
+    if args.json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.json)), exist_ok=True)
+        with open(args.json, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, ensure_ascii=False, indent=2)
+
+    for w in report["warnings"]:
+        print(f"[warn] {w}")
+    for e in report["errors"]:
+        print(f"[fail] {e}", file=sys.stderr)
+    if report["ok"]:
+        st = report["stats"]
+        print(
+            f"[ok] svg_lint PASS: {args.svg} "
+            f"(elements={st['elements']}, texts={st['texts']}, paths={st['paths']}, icons={st['icons']})"
+        )
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

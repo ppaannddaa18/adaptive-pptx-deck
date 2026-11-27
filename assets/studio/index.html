@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Adaptive PPTX Studio · 本地交互预览工作台</title>
+<style>
+  :root {
+    --bg: #0f131a;
+    --panel: #171c26;
+    --panel2: #1f2633;
+    --border: #2c3547;
+    --text: #e6edf7;
+    --muted: #8b98ad;
+    --accent: #3b82f6;
+    --accent2: #10b981;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; overflow: hidden; }
+  .app { display: grid; grid-template-rows: 48px 1fr; height: 100vh; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border); gap: 12px; }
+  .brand { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 8px; }
+  .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); }
+  .badge.ok { color: #34d399; border-color: #065f46; }
+  .badge.warn { color: #fbbf24; border-color: #78350f; }
+  .toolbar { display: flex; align-items: center; gap: 8px; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--border); padding: 6px 11px; border-radius: 6px; cursor: pointer; font-size: 12px; transition: .15s; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.success { background: var(--accent2); border-color: var(--accent2); color: #052e16; font-weight: 600; }
+  button.active { background: #1d4ed8; border-color: #60a5fa; color: #fff; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .main { display: grid; grid-template-columns: 220px 1fr 380px; min-height: 0; }
+  .sidebar { background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .thumb { border: 1px solid var(--border); border-radius: 8px; padding: 6px; background: var(--panel2); cursor: pointer; position: relative; }
+  .thumb.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .thumb-img { width: 100%; aspect-ratio: 16/9; background: #0b0e14; border-radius: 4px; overflow: hidden; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 11px; }
+  .thumb-img img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb-meta { display: flex; align-items: center; justify-content: space-between; margin-top: 5px; font-size: 11px; color: var(--muted); gap: 4px; }
+  .thumb-title { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; margin-top: 2px; }
+  .stage-wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 18px; position: relative; overflow: auto; background: radial-gradient(circle at 50% 40%, #161d2b, #0c1017); }
+  .stage { position: relative; width: min(100%, 960px); aspect-ratio: 16 / 9; background: #fff; border-radius: 6px; box-shadow: 0 18px 48px rgba(0,0,0,.55); overflow: hidden; user-select: none; }
+  .stage img, .stage .svg-host { width: 100%; height: 100%; display: block; object-fit: contain; }
+  .stage .svg-host svg { width: 100%; height: 100%; display: block; }
+  .overlay-layer { position: absolute; inset: 0; pointer-events: none; }
+  .shape-box { position: absolute; border: 1px dashed rgba(59,130,246,.85); background: rgba(59,130,246,.08); pointer-events: auto; cursor: help; }
+  .shape-box:hover { background: rgba(59,130,246,.22); border-style: solid; z-index: 20; }
+  .shape-tag { position: absolute; top: -1px; left: -1px; background: rgba(15,23,42,.88); color: #93c5fd; font-size: 9px; padding: 0 4px; line-height: 14px; white-space: nowrap; border-bottom-right-radius: 3px; }
+  .pin { position: absolute; width: 22px; height: 22px; border-radius: 50%; background: var(--warn); color: #111; font-weight: 700; font-size: 11px; display: flex; align-items: center; justify-content: center; transform: translate(-50%,-50%); box-shadow: 0 2px 8px rgba(0,0,0,.5); cursor: pointer; z-index: 30; border: 2px solid #fff; }
+  .pin.resolved { background: var(--accent2); opacity: .65; }
+  .stage-status { margin-top: 10px; font-size: 12px; color: var(--muted); display: flex; gap: 14px; align-items: center; }
+  .inspector { background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+  .tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .tab { flex: 1; text-align: center; padding: 10px 6px; cursor: pointer; font-size: 12px; color: var(--muted); border-bottom: 2px solid transparent; }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  .pane { flex: 1; overflow-y: auto; padding: 12px; display: none; flex-direction: column; gap: 10px; }
+  .pane.active { display: flex; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+  input[type=text], input[type=number], select, textarea { width: 100%; background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 8px; font: 12px/1.45 inherit; }
+  textarea.code { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; min-height: 160px; resize: vertical; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .actions { padding: 10px 12px; border-top: 1px solid var(--border); display: flex; gap: 8px; flex-wrap: wrap; background: var(--panel); }
+  .ann-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 5px; }
+  .ann-card.resolved { opacity: .6; }
+  .ann-head { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); }
+  .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #1e293b; color: #f8fafc; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--accent); box-shadow: 0 8px 24px rgba(0,0,0,.45); font-size: 12px; display: none; z-index: 99; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <span>Adaptive PPTX Studio</span>
+      <span id="metaBadge" class="badge">加载中…</span>
+      <span id="warnBadge" class="badge ok">0 告警</span>
+    </div>
+    <div class="toolbar">
+      <button id="btnBoxes">形状包围盒</button>
+      <button id="btnSvgMode" style="display:none">SVG 实时矢量</button>
+      <button id="btnPinMode">画布打点批注</button>
+      <button id="btnRebuildPage" class="primary">重建本页 (--pages)</button>
+      <button id="btnRebuildAll">全稿重建</button>
+    </div>
+  </div>
+
+  <div class="main">
+    <div id="sidebar" class="sidebar"></div>
+
+    <div class="stage-wrap">
+      <div id="stage" class="stage">
+        <img id="stageImg" alt="Slide preview" style="display:none" />
+        <div id="stageSvg" class="svg-host" style="display:none"></div>
+        <div id="stageEmpty" style="display:flex;align-items:center;justify-content:center;height:100%;color:#64748b;font-size:14px;">
+          尚未渲染预览图，点击右上角「重建本页」或「全稿重建」
+        </div>
+        <div id="boxLayer" class="overlay-layer" style="display:none"></div>
+        <div id="pinLayer" class="overlay-layer"></div>
+      </div>
+      <div class="stage-status">
+        <span id="statusPage">第 - / - 页</span>
+        <span id="statusHover">悬停形状可查看角色名与几何坐标</span>
+      </div>
+    </div>
+
+    <div class="inspector">
+      <div class="tabs">
+        <div class="tab active" data-tab="form">字段编辑</div>
+        <div class="tab" data-tab="raw">JSON / SVG</div>
+        <div class="tab" data-tab="ann">批注 (<span id="annCount">0</span>)</div>
+      </div>
+
+      <div id="pane-form" class="pane active">
+        <div class="row2">
+          <label>版式 archetype <input id="fArchetype" type="text" readonly /></label>
+          <label>三路通道 source
+            <select id="fSource">
+              <option value="">auto（自动路由）</option>
+              <option value="template">template（模板原页）</option>
+              <option value="engine">engine（引擎原生）</option>
+              <option value="svg">svg（SVG DrawingML）</option>
+            </select>
+          </label>
+        </div>
+        <div class="row2">
+          <label>指定模板页 templateSlide <input id="fTplSlide" type="number" min="1" placeholder="留空自动" /></label>
+          <label>左右翻转 flip
+            <select id="fFlip">
+              <option value="false">false（默认）</option>
+              <option value="true">true（翻转）</option>
+            </select>
+          </label>
+        </div>
+        <label>眉标 kicker <input id="fKicker" type="text" /></label>
+        <label>标题 title <input id="fTitle" type="text" /></label>
+        <label>副标题 / 导语 subtitle <input id="fSubtitle" type="text" /></label>
+        <label>核心结论 takeaway <textarea id="fTakeaway" rows="2"></textarea></label>
+        <label>脚注 footnote <input id="fFootnote" type="text" /></label>
+        <label>演讲者备注 notes <textarea id="fNotes" rows="3"></textarea></label>
+        <label>结构化主体数据（items / steps / rows / blocks 等，JSON）
+          <textarea id="fBodyJson" class="code"></textarea>
+        </label>
+      </div>
+
+      <div id="pane-raw" class="pane">
+        <label>当前页完整 brief.json 片段
+          <textarea id="rawPageJson" class="code" style="min-height:260px"></textarea>
+        </label>
+        <div id="svgEditorBox" style="display:none;flex-direction:column;gap:6px;">
+          <label>SVG 源码（保存回写 .svg / inline brief，自动执行 svg_lint）
+            <textarea id="rawSvgText" class="code" style="min-height:220px"></textarea>
+          </label>
+          <button id="btnSaveSvg">保存 SVG 并执行门禁</button>
+          <div id="svgLintMsg" style="font-size:11px;color:var(--muted)"></div>
+        </div>
+      </div>
+
+      <div id="pane-ann" class="pane">
+        <div style="font-size:11px;color:var(--muted)">
+          开启顶部「画布打点批注」后，点击画布任意位置即可添加批注并写入 <code>build/review_annotations.json</code>。
+        </div>
+        <div id="annList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+
+      <div class="actions">
+        <button id="btnSaveForm" class="success">保存 brief.json</button>
+        <button id="btnSaveAndRebuild" class="primary">保存并重建本页</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+const S = {
+  state: null,
+  curPage: 1,
+  showBoxes: false,
+  svgMode: false,
+  pinMode: false,
+  activeTab: 'form',
+  lastEditTab: 'form',
+  rebuilding: false,
+  _renderSeq: 0,
+};
+
+const STRUCT_KEYS = [
+  'items','steps','rows','headers','blocks','quadrants','lines','kpis','chart','charts',
+  'bullets','stages','events','milestones','cards','left','right','columns','points','quote','number','value','meta'
+];
+
+function toast(msg, isErr=false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? '#ef4444' : '#3b82f6';
+  el.style.display = 'block';
+  clearTimeout(S._toastTimer);
+  S._toastTimer = setTimeout(() => el.style.display = 'none', 3200);
+}
+
+async function api(url, opts) {
+  const res = await fetch(url, opts);
+  const ct = res.headers.get('content-type') || '';
+  const data = ct.includes('application/json') ? await res.json() : await res.text();
+  if (!res.ok) throw new Error((data && data.error) || res.statusText);
+  return data;
+}
+
+async function refreshState() {
+  S.state = await api('/api/state');
+  const total = S.state.slides.length;
+  if (S.curPage > total) S.curPage = Math.max(1, total);
+  document.getElementById('metaBadge').textContent = `${total} 页 · ${S.state.widthPt}×${S.state.heightPt}pt`;
+  const wCnt = (S.state.warnings || []).length;
+  const wb = document.getElementById('warnBadge');
+  wb.textContent = wCnt ? `${wCnt} 告警` : '0 告警';
+  wb.className = 'badge ' + (wCnt || S.state.degraded ? 'warn' : 'ok');
+  renderSidebar();
+  renderCurrentSlide();
+  renderAnnotations();
+}
+
+function renderSidebar() {
+  const sb = document.getElementById('sidebar');
+  sb.innerHTML = '';
+  const anns = S.state.annotations || [];
+  for (const sl of S.state.slides) {
+    const div = document.createElement('div');
+    div.className = 'thumb' + (sl.page === S.curPage ? ' active' : '');
+    const openAnns = anns.filter(a => a.page === sl.page && !a.resolved).length;
+    div.innerHTML = `
+      <div class="thumb-img">${sl.hasPng ? `<img src="${escapeHtml(sl.pngUrl)}" loading="lazy"/>` : (sl.hasSvg ? 'SVG 矢量页' : '待渲染')}</div>
+      <div class="thumb-title">${String(sl.page).padStart(2,'0')}. ${escapeHtml(sl.title)}</div>
+      <div class="thumb-meta">
+        <span>${escapeHtml(sl.archetype)} · ${escapeHtml(sl.source)}</span>
+        ${openAnns ? `<span style="color:#fbbf24">● ${openAnns} 批注</span>` : `<span>${sl.shapes.length} 形状</span>`}
+      </div>
+    `;
+    div.onclick = () => { S.curPage = sl.page; renderSidebar(); renderCurrentSlide(); renderAnnotations(); };
+    sb.appendChild(div);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function renderCurrentSlide() {
+  const sl = S.state.slides[S.curPage - 1];
+  const pageObj = (S.state.brief.pages || [])[S.curPage - 1] || {};
+  if (!sl) return;
+
+  document.getElementById('statusPage').textContent = `第 ${sl.page} / ${S.state.slides.length} 页 · ${sl.archetype} (${sl.source})`;
+  const btnSvg = document.getElementById('btnSvgMode');
+  btnSvg.style.display = sl.hasSvg ? '' : 'none';
+  if (!sl.hasSvg) S.svgMode = false;
+  btnSvg.classList.toggle('active', S.svgMode);
+
+  const imgEl = document.getElementById('stageImg');
+  const svgEl = document.getElementById('stageSvg');
+  const emptyEl = document.getElementById('stageEmpty');
+
+  if (sl.hasSvg && (S.svgMode || !sl.hasPng)) {
+    imgEl.style.display = 'none';
+    emptyEl.style.display = 'none';
+    svgEl.style.display = 'block';
+    svgEl.innerHTML = '';
+    const safeImg = document.createElement('img');
+    safeImg.src = sl.svgUrl;
+    safeImg.style.width = '100%';
+    safeImg.style.height = '100%';
+    safeImg.style.objectFit = 'contain';
+    safeImg.onerror = () => {
+      svgEl.innerHTML = `<div style="padding:24px;color:#ef4444">SVG 加载失败</div>`;
+    };
+    svgEl.appendChild(safeImg);
+  } else if (sl.hasPng) {
+    svgEl.style.display = 'none';
+    emptyEl.style.display = 'none';
+    imgEl.style.display = 'block';
+    imgEl.src = sl.pngUrl;
+  } else {
+    imgEl.style.display = 'none';
+    svgEl.style.display = 'none';
+    emptyEl.style.display = 'flex';
+  }
+
+  const boxLayer = document.getElementById('boxLayer');
+  boxLayer.style.display = S.showBoxes ? 'block' : 'none';
+  boxLayer.innerHTML = '';
+  const W = S.state.widthPt || 960;
+  const H = S.state.heightPt || 540;
+  for (const sh of (sl.shapes || [])) {
+    const b = document.createElement('div');
+    b.className = 'shape-box';
+    b.style.left = `${(sh.x / W) * 100}%`;
+    b.style.top = `${(sh.y / H) * 100}%`;
+    b.style.width = `${(sh.w / W) * 100}%`;
+    b.style.height = `${(sh.h / H) * 100}%`;
+    const unitTag = sh.unit ? ` [${sh.unit}]` : '';
+    b.innerHTML = `<span class="shape-tag">${escapeHtml(sh.name)}${escapeHtml(unitTag)}</span>`;
+    b.onmouseenter = () => {
+      const cm = sh.chartRender ? ` · chart=${sh.chartRender}` : '';
+      document.getElementById('statusHover').textContent =
+        `${sh.name} (role=${sh.role}, comp=${sh.comp || '-'}, unit=${sh.unit || '-'}${cm}) @ (${sh.x}, ${sh.y}, ${sh.w}×${sh.h}pt)`;
+    };
+    boxLayer.appendChild(b);
+  }
+
+  const pinLayer = document.getElementById('pinLayer');
+  pinLayer.innerHTML = '';
+  const pageAnns = (S.state.annotations || []).filter(a => a.page === sl.page);
+  pageAnns.forEach((a, idx) => {
+    const p = document.createElement('div');
+    p.className = 'pin' + (a.resolved ? ' resolved' : '');
+    p.style.left = `${a.xPct}%`;
+    p.style.top = `${a.yPct}%`;
+    p.textContent = String(idx + 1);
+    p.title = a.text;
+    p.style.pointerEvents = 'auto';
+    p.onclick = (ev) => { ev.stopPropagation(); switchTab('ann'); };
+    pinLayer.appendChild(p);
+  });
+
+  document.getElementById('fArchetype').value = pageObj.archetype || 'bullets';
+  document.getElementById('fSource').value = pageObj.source || '';
+  document.getElementById('fTplSlide').value = pageObj.templateSlide || '';
+  document.getElementById('fFlip').value = pageObj.flip ? 'true' : 'false';
+  document.getElementById('fKicker').value = pageObj.kicker || '';
+  document.getElementById('fTitle').value = pageObj.title || '';
+  document.getElementById('fSubtitle').value = pageObj.subtitle || pageObj.lead || '';
+  document.getElementById('fTakeaway').value = pageObj.takeaway || pageObj.callout || '';
+  document.getElementById('fFootnote').value = pageObj.footnote || '';
+  document.getElementById('fNotes').value = pageObj.notes || '';
+
+  const subBody = {};
+  for (const k of STRUCT_KEYS) {
+    if (pageObj[k] !== undefined) subBody[k] = pageObj[k];
+  }
+  document.getElementById('fBodyJson').value = Object.keys(subBody).length ? JSON.stringify(subBody, null, 2) : '';
+  document.getElementById('rawPageJson').value = JSON.stringify(pageObj, null, 2);
+
+  const mySeq = ++S._renderSeq;
+  const svgBox = document.getElementById('svgEditorBox');
+  if (sl.hasSvg) {
+    svgBox.style.display = 'flex';
+    try {
+      const res = await api(`/api/slide/${sl.page}/svg?raw=1`);
+      if (mySeq !== S._renderSeq) return;
+      document.getElementById('rawSvgText').value = res.svg || '';
+      const lr = res.lint || {};
+      document.getElementById('svgLintMsg').textContent = lr.ok
+        ? `svg_lint PASS（${(lr.warnings || []).length} 告警）`
+        : `svg_lint FAIL：${(lr.errors || []).join('；')}`;
+    } catch (_) {}
+  } else {
+    svgBox.style.display = 'none';
+  }
+}
+
+function renderAnnotations() {
+  const list = document.getElementById('annList');
+  const all = S.state.annotations || [];
+  document.getElementById('annCount').textContent = String(all.filter(a => !a.resolved).length);
+  list.innerHTML = '';
+  if (!all.length) {
+    list.innerHTML = '<div style="color:var(--muted);font-size:12px">暂无批注</div>';
+    return;
+  }
+  for (const a of all) {
+    const card = document.createElement('div');
+    card.className = 'ann-card' + (a.resolved ? ' resolved' : '');
+    card.innerHTML = `
+      <div class="ann-head">
+        <span>p${String(a.page).padStart(2,'0')} · (${a.xPct}%, ${a.yPct}%)</span>
+        <div>
+          <button data-act="jump">定位</button>
+          <button data-act="toggle">${a.resolved ? '重开' : '已解决'}</button>
+          <button data-act="del">删除</button>
+        </div>
+      </div>
+      <div>${escapeHtml(a.text)}</div>
+    `;
+    card.querySelector('[data-act="jump"]').onclick = () => {
+      S.curPage = a.page; renderSidebar(); renderCurrentSlide();
+    };
+    card.querySelector('[data-act="toggle"]').onclick = async () => {
+      await api('/api/annotations', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({action:'toggle', id: a.id}) });
+      await refreshState();
+    };
+    card.querySelector('[data-act="del"]').onclick = async () => {
+      await api('/api/annotations', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({action:'delete', id: a.id}) });
+      await refreshState();
+    };
+    list.appendChild(card);
+  }
+}
+
+function collectEditedPage() {
+  if (S.lastEditTab === 'raw') {
+    return JSON.parse(document.getElementById('rawPageJson').value);
+  }
+  const orig = JSON.parse(JSON.stringify((S.state.brief.pages || [])[S.curPage - 1] || {}));
+  const setOrDel = (k, v) => { if (v !== '' && v !== null && v !== undefined) orig[k] = v; else delete orig[k]; };
+  setOrDel('source', document.getElementById('fSource').value);
+  const ts = document.getElementById('fTplSlide').value.trim();
+  if (ts) orig.templateSlide = parseInt(ts, 10); else delete orig.templateSlide;
+  const flip = document.getElementById('fFlip').value === 'true';
+  if (flip) orig.flip = true; else delete orig.flip;
+  setOrDel('kicker', document.getElementById('fKicker').value.trim());
+  setOrDel('title', document.getElementById('fTitle').value.trim());
+  const subVal = document.getElementById('fSubtitle').value.trim();
+  const subKey = (orig.lead !== undefined && orig.subtitle === undefined) ? 'lead' : 'subtitle';
+  setOrDel(subKey, subVal);
+  const takeVal = document.getElementById('fTakeaway').value.trim();
+  const takeKey = (orig.callout !== undefined && orig.takeaway === undefined) ? 'callout' : 'takeaway';
+  setOrDel(takeKey, takeVal);
+  setOrDel('footnote', document.getElementById('fFootnote').value.trim());
+  setOrDel('notes', document.getElementById('fNotes').value.trim());
+
+  const bodyRaw = document.getElementById('fBodyJson').value.trim();
+  if (bodyRaw) {
+    const parsed = JSON.parse(bodyRaw);
+    for (const k of STRUCT_KEYS) {
+      if (parsed[k] !== undefined) orig[k] = parsed[k];
+      else delete orig[k];
+    }
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!STRUCT_KEYS.includes(k)) orig[k] = v;
+    }
+  } else {
+    for (const k of STRUCT_KEYS) delete orig[k];
+  }
+  return orig;
+}
+
+async function saveCurrentPage() {
+  const pageObj = collectEditedPage();
+  await api(`/api/slide/${S.curPage}`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ page: pageObj }),
+  });
+  toast(`已保存第 ${S.curPage} 页到 brief.json`);
+}
+
+async function doRebuild(full=false) {
+  if (S.rebuilding) return;
+  S.rebuilding = true;
+  const btns = ['btnSaveAndRebuild', 'btnRebuildPage', 'btnRebuildAll'].map(id => document.getElementById(id));
+  btns.forEach(b => { if (b) b.disabled = true; });
+  try {
+    toast(full ? '正在全稿重建与渲染…' : `正在局部重建第 ${S.curPage} 页…`);
+    const res = await api('/api/rebuild', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(full ? { full: true } : { page: S.curPage, full: false }),
+    });
+    await refreshState();
+    if (res.renderWarning) toast(`构建完成但渲染提示：${res.renderWarning}`, true);
+    else if (full) toast(`全稿重建完成 (${res.elapsedMs}ms)，deck.pptx 已同步`);
+    else toast(`第 ${S.curPage} 页预览已刷新 (${res.elapsedMs}ms)；交付前请点「全稿重建」同步 deck.pptx`);
+  } finally {
+    S.rebuilding = false;
+    btns.forEach(b => { if (b) b.disabled = false; });
+  }
+}
+
+function switchTab(name) {
+  S.activeTab = name;
+  if (name === 'form' || name === 'raw') S.lastEditTab = name;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === `pane-${name}`));
+}
+
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => switchTab(t.dataset.tab));
+
+document.getElementById('btnBoxes').onclick = (e) => {
+  S.showBoxes = !S.showBoxes;
+  e.target.classList.toggle('active', S.showBoxes);
+  renderCurrentSlide();
+};
+document.getElementById('btnSvgMode').onclick = () => {
+  S.svgMode = !S.svgMode;
+  renderCurrentSlide();
+};
+document.getElementById('btnPinMode').onclick = (e) => {
+  S.pinMode = !S.pinMode;
+  e.target.classList.toggle('active', S.pinMode);
+  document.getElementById('stage').style.cursor = S.pinMode ? 'crosshair' : 'default';
+};
+document.getElementById('stage').onclick = async (ev) => {
+  if (!S.pinMode) return;
+  const rect = ev.currentTarget.getBoundingClientRect();
+  const xPct = ((ev.clientX - rect.left) / rect.width) * 100;
+  const yPct = ((ev.clientY - rect.top) / rect.height) * 100;
+  const text = prompt(`在第 ${S.curPage} 页 (${xPct.toFixed(1)}%, ${yPct.toFixed(1)}%) 添加修改批注：`);
+  if (!text || !text.trim()) return;
+  await api('/api/annotations', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ action: 'add', page: S.curPage, xPct, yPct, text: text.trim() }),
+  });
+  await refreshState();
+  toast('批注已持久化到 build/review_annotations.json');
+};
+
+document.getElementById('btnSaveForm').onclick = async () => {
+  try { await saveCurrentPage(); await refreshState(); } catch (e) { toast(e.message, true); }
+};
+document.getElementById('btnSaveAndRebuild').onclick = async () => {
+  try { await saveCurrentPage(); await doRebuild(false); } catch (e) { toast(e.message, true); }
+};
+document.getElementById('btnRebuildPage').onclick = async () => {
+  try { await doRebuild(false); } catch (e) { toast(e.message, true); }
+};
+document.getElementById('btnRebuildAll').onclick = async () => {
+  try { await doRebuild(true); } catch (e) { toast(e.message, true); }
+};
+document.getElementById('btnSaveSvg').onclick = async () => {
+  try {
+    const svg = document.getElementById('rawSvgText').value;
+    const res = await api(`/api/slide/${S.curPage}/svg`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ svg }),
+    });
+    const ok = res.lint && res.lint.ok;
+    toast(ok ? 'SVG 已保存且通过 svg_lint 门禁' : `SVG 已保存但门禁失败：${(res.lint.errors||[]).join('；')}`, !ok);
+    await refreshState();
+  } catch (e) { toast(e.message, true); }
+};
+
+refreshState().catch(e => toast(`初始化失败：${e.message}`, true));
+</script>
+</body>
+</html>

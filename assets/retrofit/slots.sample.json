@@ -1,0 +1,25 @@
+{
+  "slots": [
+    {
+      "id": "cover",
+      "rect": [0, 0, 13.33, 7.5],
+      "concept": "封面整幅底图：与主题相关的环境/建筑，左侧留安静区",
+      "search_en": "electricity pylon",
+      "fallback_en": "transmission tower"
+    },
+    {
+      "id": "section-photo",
+      "rect": [7.8, 0, 5.53, 7.5],
+      "concept": "章节封面右侧竖幅图版：主体偏右，左缘会被渐变压掉",
+      "search_en": "electrical substation",
+      "fallback_en": "power substation"
+    },
+    {
+      "id": "body-figure",
+      "rect": [4.45, 2.5, 3.3, 3.06],
+      "concept": "正文插图：方形，与相邻卡片上下对齐",
+      "search_en": "stock exchange",
+      "fallback_en": "trading floor"
+    }
+  ]
+}

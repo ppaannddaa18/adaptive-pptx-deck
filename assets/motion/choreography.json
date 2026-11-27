@@ -1,0 +1,261 @@
+{
+  "version": 2,
+  "selection_model": "v2",
+  "description": "组件语义 → 版式节拍 → 效果族 → 候选。profile 管风格，本文件管编排；motion_spec.py 读取。",
+  "intra_order": ["container", "media", "canvas", "marker", "connector", "header", "body", "emphasis", "subtitle", "takeaway", "title"],
+  "intra_overrides": {
+    "kpis": ["container", "header", "body", "emphasis", "subtitle"],
+    "process": ["container", "header", "marker", "connector", "emphasis", "body"],
+    "steps": ["container", "header", "marker", "connector", "emphasis", "body"],
+    "compare": ["container", "header", "body", "marker", "connector"],
+    "timeline": ["connector", "marker", "container", "body", "subtitle"],
+    "split": ["container", "media", "emphasis", "body", "subtitle"],
+    "bullets": ["container", "emphasis", "body"],
+    "bignumber": ["container", "emphasis", "body", "subtitle"],
+    "grid": ["container", "header", "media", "emphasis", "body"],
+    "matrix": ["container", "emphasis", "body"],
+    "table": ["container", "media", "subtitle", "takeaway"],
+    "svg": ["container", "takeaway", "media", "marker", "emphasis", "header", "body", "subtitle", "connector"]
+  },
+  "archetypes": {
+    "cover": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker"], "gap": 100},
+        {"names": ["t_title"], "gap": 110},
+        {"classes": ["subtitle"], "gap": 40, "unit_gap": 50, "order": "tb"},
+        {"names": ["k_rule", "k_subrule"], "gap": 90}
+      ]
+    },
+    "section": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["n_num"], "gap": 80},
+        {"names": ["t_title"], "gap": 100},
+        {"classes": ["subtitle"], "gap": 90, "unit_gap": 60},
+        {"names": ["k_rule", "k_subrule"], "gap": 120}
+      ]
+    },
+    "agenda": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"classes": ["container", "media", "emphasis", "body", "subtitle", "header"], "gap": 90, "unit_gap": 70, "order": "idx"}
+      ]
+    },
+    "kpis": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title", "b_lead"], "gap": 90},
+        {"classes": ["container", "header", "body", "emphasis", "subtitle"], "gap": 110, "unit_gap": 140, "order": "idx", "intra": 35}
+      ]
+    },
+    "split": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"names": ["r_figbox"], "comps": ["fig", "cap"], "gap": 110, "unit_gap": 40},
+        {"classes": ["header", "emphasis", "body"], "gap": 120, "unit_gap": 100, "order": "idx"},
+        {"names": ["r_callout", "b_call"], "gap": 160, "intra": 25}
+      ]
+    },
+    "process": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"comps": ["link", "tl"], "gap": 80, "order": "lr"},
+        {"classes": ["container", "header", "marker", "emphasis", "body"], "gap": 80, "unit_gap": 110, "order": "idx"},
+        {"classes": ["takeaway"], "gap": 160, "intra": 25}
+      ]
+    },
+    "steps": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"classes": ["container", "media", "marker", "header", "emphasis", "body"], "gap": 100, "unit_gap": 110, "order": "idx"},
+        {"classes": ["takeaway"], "gap": 150, "intra": 25}
+      ]
+    },
+    "compare": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"comps": ["col", "head", "accent", "vs"], "classes": ["media"], "gap": 110, "unit_gap": 80, "order": "lr"},
+        {"classes": ["body", "connector", "header"], "gap": 80, "unit_gap": 90, "order": "idx", "intra": 25},
+        {"classes": ["takeaway"], "gap": 150, "intra": 25}
+      ]
+    },
+    "timeline": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"names": ["l_tl", "l_prog"], "gap": 90},
+        {"classes": ["marker", "connector", "container", "header", "body", "subtitle"], "gap": 80, "unit_gap": 110, "order": "idx"}
+      ]
+    },
+    "bullets": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"classes": ["container", "media", "header", "emphasis", "body"], "gap": 110, "unit_gap": 100, "order": "idx"},
+        {"classes": ["takeaway"], "gap": 150, "intra": 25}
+      ]
+    },
+    "closing": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "t_title"], "gap": 110},
+        {"classes": ["header", "emphasis", "body"], "gap": 110, "unit_gap": 80, "order": "idx"},
+        {"comps": ["adv"], "gap": 100},
+        {"names": ["k_rule", "k_subrule"], "gap": 100}
+      ]
+    },
+    "quote": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["b_quote"], "gap": 120},
+        {"names": ["k_rule", "k_subrule", "s_attr"], "gap": 110, "intra": 30}
+      ]
+    },
+    "bignumber": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"names": ["r_card0", "r_panel0", "n_val0"], "gap": 100, "intra": 35},
+        {"classes": ["header", "body", "subtitle"], "gap": 110, "unit_gap": 60, "order": "tb"}
+      ]
+    },
+    "grid": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"classes": ["container", "header", "media", "emphasis", "body"], "gap": 110, "unit_gap": 100, "order": "idx", "intra": 30}
+      ]
+    },
+    "matrix": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"comps": ["axis"], "gap": 90, "unit_gap": 60, "order": "idx"},
+        {"classes": ["container", "header", "emphasis", "body"], "gap": 100, "unit_gap": 100, "order": "idx", "intra": 30}
+      ]
+    },
+    "table": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"classes": ["media", "subtitle"], "gap": 110, "unit_gap": 60, "order": "tb"},
+        {"classes": ["takeaway"], "gap": 150, "intra": 25}
+      ]
+    },
+    "svg": {
+      "beats": [
+        {"classes": ["canvas"], "gap": 0},
+        {"names": ["k_bar", "k_pill", "k_kicker", "k_rule", "k_subrule"], "gap": 0},
+        {"names": ["t_title"], "gap": 90},
+        {"classes": ["container", "media", "marker", "emphasis", "header", "body", "subtitle"], "gap": 100, "unit_gap": 85, "order": "lr", "intra": 25},
+        {"classes": ["connector"], "gap": 70, "order": "lr"},
+        {"classes": ["takeaway"], "gap": 140, "intra": 25}
+      ]
+    }
+  },
+  "families": {
+    "fade": [
+      {"effect": "Fade", "id": 10, "duration": 320},
+      {"effect": "Dissolve", "id": 9, "duration": 340}
+    ],
+    "reveal": [
+      {"effect": "Wipe", "id": 22, "duration": 320}
+    ],
+    "zoom": [
+      {"effect": "Zoom", "id": 23, "duration": 340}
+    ],
+    "rise": [
+      {"effect": "RiseSmall", "id": 34, "duration": 360}
+    ],
+    "rotate": [
+      {"effect": "GrowAndTurn", "id": 31, "duration": 400}
+    ]
+  },
+  "profiles": {
+    "restrained": {
+      "gesture_budget": 4,
+      "family_share_max": 0.55,
+      "families": ["fade", "reveal", "zoom", "rise"],
+      "share_target": {"fade": 0.38, "reveal": 0.32, "zoom": 0.18, "rise": 0.12}
+    },
+    "energetic": {
+      "gesture_budget": 5,
+      "family_share_max": 0.50,
+      "families": ["fade", "reveal", "zoom", "rise", "rotate"],
+      "share_target": {"fade": 0.30, "reveal": 0.28, "zoom": 0.22, "rise": 0.14, "rotate": 0.06}
+    }
+  },
+  "class_rules": {
+    "canvas": {"any": ["fade"]},
+    "furniture": {"any": ["fade"]},
+    "header": {"any": ["reveal", "fade"]},
+    "title": {"any": ["rise"]},
+    "subtitle": {"bar": ["reveal", "fade"], "any": ["fade", "reveal"]},
+    "container": {"S": ["fade", "reveal"], "M": ["rise", "reveal", "fade", "rotate"], "L": ["fade"], "bar": ["reveal", "fade"], "any": ["fade", "reveal"]},
+    "takeaway": {"bar": ["reveal", "rise", "fade"], "M": ["reveal", "rise", "fade"], "S": ["fade", "reveal"], "L": ["fade"], "any": ["reveal", "rise", "fade"]},
+    "body": {"bar": ["reveal", "fade"], "S": ["fade", "rise", "zoom"], "M": ["reveal", "fade", "rise"], "L": ["fade"], "any": ["fade", "reveal"]},
+    "emphasis": {"any": ["zoom", "fade"]},
+    "marker": {"any": ["zoom", "fade"]},
+    "connector": {"any": ["reveal"]},
+    "media": {"any": ["fade"]}
+  },
+  "tier_bands": {
+    "small_max": 0.03,
+    "large_min": 0.12,
+    "bar_min_aspect": 6.0,
+    "bar_min_area": 0.02,
+    "decorative_comps": ["rule", "subrule", "ruler", "sep", "vsep", "accent", "page", "dot", "ring", "step", "bar", "pill", "node", "vs"],
+    "bar_classes": ["body", "subtitle", "takeaway", "container"]
+  },
+  "tier_travel": {"S": 0.04, "M": 0.025, "L": 0.015},
+  "gesture_families": ["rise", "rotate"],
+  "gesture_free_classes": ["header", "title", "connector"],
+  "follow_window_ms": 80,
+  "follow_intra_ms": 15,
+  "reveal_direction": {"bar": "left", "container": "bottom", "media": "bottom", "default": "left"},
+  "global": {
+    "intra_unit_ms": 30,
+    "beat_gap_default": 100,
+    "unit_gap_default": 90,
+    "unit_spread_max": 160,
+    "min_effect_ms": 120,
+    "rise_travel": 0.035,
+    "motion_budget_per_page": {"restrained": 4, "energetic": 5},
+    "displacement_effects": [2, 30, 31, 34],
+    "banned_effects": [2, 30],
+    "no_motion_classes": ["canvas", "furniture"],
+    "fade_only_classes": ["canvas"],
+    "direction_defaults": {
+      "header": "left",
+      "body": "left",
+      "subtitle": "left",
+      "connector": "auto",
+      "media": "bottom"
+    },
+    "title_signature_classes": ["title"],
+    "title_signature_exclude_archetypes": ["cover", "section", "closing", "quote"],
+    "variant_classes": ["container", "takeaway", "body"],
+    "direction_ints": {
+      "Wipe": {"left": 2, "right": 4, "top": 3, "bottom": 1},
+      "Stretch": {"left": 4, "right": 2, "top": 1, "bottom": 3}
+    }
+  }
+}

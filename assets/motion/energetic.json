@@ -1,0 +1,21 @@
+{
+  "name": "energetic",
+  "description": "发布/路演：更强的位移和缩放，仍然整页一次性播放。",
+  "skip": ["p", "f"],
+  "roles": {
+    "a": { "effect": "Zoom", "id": 23, "duration": 800, "delay": 0, "direction": null },
+    "k": { "effect": "Wipe", "id": 22, "duration": 400, "delay": 20, "direction": 2 },
+    "t": { "effect": "Float", "id": 30, "duration": 550, "delay": 30, "direction": null },
+    "s": { "effect": "RiseUp", "id": 34, "duration": 420, "delay": 120, "direction": null },
+    "r": { "effect": "Float", "id": 30, "duration": 480, "delay": 130, "direction": null },
+    "n": { "effect": "Zoom", "id": 23, "duration": 480, "delay": 180, "direction": null },
+    "b": { "effect": "Float", "id": 30, "duration": 420, "delay": 200, "direction": null },
+    "c": { "effect": "Wipe", "id": 22, "duration": 600, "delay": 220, "direction": 1 },
+    "q": { "effect": "Zoom", "id": 23, "duration": 360, "delay": 260, "direction": null },
+    "d": { "effect": "Zoom", "id": 23, "duration": 360, "delay": 260, "direction": null },
+    "l": { "effect": "Wipe", "id": 22, "duration": 400, "delay": 320, "direction": 2 }
+  },
+  "stagger_ms": 60,
+  "page_cap_ms": 2800,
+  "max_effect_ms": 800
+}

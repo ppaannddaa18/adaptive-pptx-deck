@@ -1,0 +1,88 @@
+{
+  "schema": 2,
+  "name": "swiss-modern",
+  "dialect": "swiss",
+  "reference_size": [960, 540],
+  "colors": {
+    "bg": "F5F2EC",
+    "panel": "FFFFFF",
+    "panel_hi": "EAE5DC",
+    "accent": "D0281E",
+    "accent2": "1A1A1A",
+    "accent3": "C48B3B",
+    "warn": "A81E17",
+    "text": "141414",
+    "muted": "524F4A",
+    "dim": "8E8981",
+    "hair": "D8D2C8",
+    "on_accent": "FFFFFF",
+    "on_warn": "FFFFFF",
+    "block": "141414",
+    "on_block": "F6F3EE",
+    "on_block_muted": "E6D4CF",
+    "grad_from": "D0281E",
+    "grad_to": "A31B13",
+    "shadow": "000000"
+  },
+  "fonts": {
+    "latin": "Arial",
+    "cjk": "Noto Sans SC",
+    "head_latin": "Bahnschrift",
+    "head_cjk": "Noto Sans SC",
+    "num_latin": "Bahnschrift"
+  },
+  "type_scale": {
+    "kicker": 9.0,
+    "title": 32,
+    "section": 48,
+    "kpi": 46,
+    "h": 14,
+    "body": 12,
+    "caption": 9,
+    "foot": 7.5,
+    "page": 8,
+    "min": 6,
+    "display": 56,
+    "hero": 148,
+    "quote": 28,
+    "watermark": 220,
+    "index": 22
+  },
+  "geometry": {
+    "radius": 0,
+    "hairline": 0.75,
+    "card_gap": 14,
+    "margin_pt": 48,
+    "grid_cols": 12,
+    "gutter_pt": 16
+  },
+  "effects": {
+    "card": "flat",
+    "shadow": {
+      "blur_pt": 12,
+      "dist_pt": 3,
+      "dir_deg": 90,
+      "alpha": 0.10
+    },
+    "gradient_blocks": true,
+    "watermark_alpha": 0.08
+  },
+  "decor": {
+    "style": "swiss",
+    "top_bar_pt": 4.0,
+    "corner_tick": false,
+    "frame": false
+  },
+  "scrim": {
+    "mode": "left",
+    "strength": 0.88
+  },
+  "template": "../templates/swiss-modern.pptx",
+  "layouts": {
+    "cover": "AG Cover",
+    "section": "AG Section",
+    "closing": "AG Closing",
+    "quote": "AG Section",
+    "*": "AG Content"
+  }
+}

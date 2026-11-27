@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Build & QA outputs
+out/
+build/
+qa/
+probe/
+*.work.pptx
+*.pre-anim.pptx
+*.rejected.json
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

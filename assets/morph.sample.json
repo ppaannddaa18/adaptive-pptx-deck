@@ -1,0 +1,39 @@
+{
+  "deck": "out/sample.pptx",
+  "duration": 1.0,
+  "slides": [2, 3, 4, 5, 6, 7],
+  "tracks": [
+    {
+      "name": "!!t_title",
+      "members": {
+        "1": "t_title",
+        "2": "t_title",
+        "3": "t_title",
+        "4": "t_title",
+        "5": "t_title",
+        "6": "t_title",
+        "7": "t_title"
+      }
+    },
+    {
+      "name": "!!hero",
+      "members": {
+        "3": "r_card1",
+        "4": "c_fig"
+      }
+    }
+  ],
+  "exclude": ["b_h0", "b_t0", "b_h1", "b_t1", "b_h2", "b_t2"],
+  "remove_entrances": true,
+  "add_entrances": [
+    {
+      "slide": 3,
+      "shape": "!!hero",
+      "effectId": 10,
+      "durationMs": 500,
+      "delayMs": 600
+    }
+  ],
+  "spec": "out/build/anim_spec.json",
+  "backup": "out/sample.pre-morph.pptx"
+}

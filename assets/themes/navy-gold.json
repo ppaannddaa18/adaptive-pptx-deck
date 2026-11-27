@@ -1,0 +1,88 @@
+{
+  "schema": 2,
+  "name": "navy-gold",
+  "dialect": "navy",
+  "reference_size": [960, 540],
+  "colors": {
+    "bg": "0B1524",
+    "panel": "142338",
+    "panel_hi": "1D324E",
+    "accent": "D1AC6A",
+    "accent2": "7FA1C3",
+    "accent3": "E9DBB9",
+    "warn": "E06D53",
+    "text": "F5F2EB",
+    "muted": "A8B6C7",
+    "dim": "6F7F94",
+    "hair": "2A3F5D",
+    "on_accent": "0B1524",
+    "on_warn": "0B1524",
+    "block": "182E4B",
+    "on_block": "F5F2EB",
+    "on_block_muted": "B0C1D6",
+    "grad_from": "1E395E",
+    "grad_to": "0B1524",
+    "shadow": "000000"
+  },
+  "fonts": {
+    "latin": "Segoe UI",
+    "cjk": "Noto Sans SC",
+    "head_latin": "Georgia",
+    "head_cjk": "Noto Serif SC",
+    "num_latin": "Cambria"
+  },
+  "type_scale": {
+    "kicker": 9.0,
+    "title": 31,
+    "section": 46,
+    "kpi": 45,
+    "h": 14,
+    "body": 12,
+    "caption": 9,
+    "foot": 7.5,
+    "page": 8,
+    "min": 6,
+    "display": 54,
+    "hero": 144,
+    "quote": 27,
+    "watermark": 220,
+    "index": 22
+  },
+  "geometry": {
+    "radius": 4,
+    "hairline": 0.75,
+    "card_gap": 14,
+    "margin_pt": 48,
+    "grid_cols": 12,
+    "gutter_pt": 16
+  },
+  "effects": {
+    "card": "shadow",
+    "shadow": {
+      "blur_pt": 16,
+      "dist_pt": 5,
+      "dir_deg": 90,
+      "alpha": 0.34
+    },
+    "gradient_blocks": true,
+    "watermark_alpha": 0.08
+  },
+  "decor": {
+    "style": "navy",
+    "top_bar_pt": 2.0,
+    "corner_tick": true,
+    "frame": false
+  },
+  "scrim": {
+    "mode": "left",
+    "strength": 0.9
+  },
+  "template": "../templates/navy-gold.pptx",
+  "layouts": {
+    "cover": "AG Cover",
+    "section": "AG Section",
+    "closing": "AG Closing",
+    "quote": "AG Section",
+    "*": "AG Content"
+  }
+}

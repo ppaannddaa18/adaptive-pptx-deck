@@ -1,0 +1,88 @@
+{
+  "schema": 2,
+  "name": "morandi-magazine",
+  "dialect": "morandi",
+  "reference_size": [960, 540],
+  "colors": {
+    "bg": "F2EDE8",
+    "panel": "FAF8F5",
+    "panel_hi": "E6DED7",
+    "accent": "86524E",
+    "accent2": "6C879B",
+    "accent3": "92A48B",
+    "warn": "9C3F37",
+    "text": "2B2627",
+    "muted": "645C5D",
+    "dim": "99908F",
+    "hair": "D8CFC8",
+    "on_accent": "FAF8F5",
+    "on_warn": "FAF8F5",
+    "block": "C8B0AC",
+    "on_block": "262122",
+    "on_block_muted": "4D4241",
+    "grad_from": "CAB1AD",
+    "grad_to": "A9BCCB",
+    "shadow": "4A3D39"
+  },
+  "fonts": {
+    "latin": "Segoe UI",
+    "cjk": "Noto Sans SC",
+    "head_latin": "Georgia",
+    "head_cjk": "Noto Serif SC",
+    "num_latin": "Cambria"
+  },
+  "type_scale": {
+    "kicker": 8.8,
+    "title": 31,
+    "section": 44,
+    "kpi": 44,
+    "h": 14,
+    "body": 12,
+    "caption": 9,
+    "foot": 7.5,
+    "page": 8,
+    "min": 6,
+    "display": 52,
+    "hero": 144,
+    "quote": 27,
+    "watermark": 220,
+    "index": 22
+  },
+  "geometry": {
+    "radius": 10,
+    "hairline": 0.75,
+    "card_gap": 14,
+    "margin_pt": 48,
+    "grid_cols": 12,
+    "gutter_pt": 16
+  },
+  "effects": {
+    "card": "shadow",
+    "shadow": {
+      "blur_pt": 14,
+      "dist_pt": 4,
+      "dir_deg": 90,
+      "alpha": 0.08
+    },
+    "gradient_blocks": true,
+    "watermark_alpha": 0.08
+  },
+  "decor": {
+    "style": "morandi",
+    "top_bar_pt": 0.0,
+    "corner_tick": false,
+    "frame": false
+  },
+  "scrim": {
+    "mode": "left",
+    "strength": 0.86
+  },
+  "template": "../templates/morandi-magazine.pptx",
+  "layouts": {
+    "cover": "AG Cover",
+    "section": "AG Section",
+    "closing": "AG Closing",
+    "quote": "AG Section",
+    "*": "AG Content"
+  }
+}

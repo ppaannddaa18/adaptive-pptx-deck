@@ -1,0 +1,974 @@
+"""新手引导：体检、源材料解析与蓝图、生成起点简报、跑通示例、告诉你下一步做什么。
+
+六条命令：
+  python scripts/guide.py doctor                             检查环境和依赖
+  python scripts/guide.py ingest --input a.pdf --out out     解析 PDF/DOCX/PPTX/URL 为结构化源包（Step 0）
+  python scripts/guide.py outline --out out                  生成逐页策略蓝图 design_spec.md
+  python scripts/guide.py demo                               用内置示例跑通全链路
+  python scripts/guide.py init --yes                         生成一份可编辑的起点简报
+  python scripts/guide.py next --out out                     根据已有产物提示下一步
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+import safeio
+
+THEMES = ("swiss-modern", "navy-gold", "academic-green", "morandi-magazine")
+MOTIONS = ("restrained", "energetic")
+FORCE_DEFAULTS = False
+
+
+# ---------------------------------------------------------------- helpers
+
+def _ok(text):
+    print(f"  [ok]   {text}")
+
+
+def _warn(text):
+    print(f"  [warn] {text}")
+
+
+def _fail(text):
+    print(f"  [fail] {text}")
+
+
+def _ask(prompt, default, cast=str, choices=None):
+    if FORCE_DEFAULTS or not sys.stdin.isatty():
+        return default
+    suffix = f" [{default}]"
+    if choices:
+        suffix = f" ({'/'.join(choices)})" + suffix
+    for _ in range(3):
+        try:
+            raw = input(f"{prompt}{suffix}: ").strip()
+        except EOFError:
+            print()
+            return default
+        if not raw:
+            return default
+        try:
+            value = cast(raw)
+        except (TypeError, ValueError):
+            print("  输入格式不对，再试一次。")
+            continue
+        if choices and str(value) not in choices:
+            print(f"  只能是：{', '.join(choices)}")
+            continue
+        return value
+    return default
+
+
+def _quote(path):
+    return f'"{path}"'
+
+
+def _sibling(name):
+    return os.path.join(HERE, name)
+
+
+# ------------------------------------------------------- 验收结果（四态）读取
+PASS, FAIL, INCOMPLETE, EXEMPT = "PASS", "FAIL", "INCOMPLETE", "EXEMPT"
+
+
+def _check_status(check):
+    """返回检查项状态；旧报告没有 status 字段时按 ok 兼容成 PASS/FAIL。"""
+    status = check.get("status") if isinstance(check, dict) else None
+    if isinstance(status, str) and status.strip():
+        return status.strip().upper()
+    if isinstance(check, dict) and check.get("ok") is not None:
+        return PASS if check.get("ok") else FAIL
+    return INCOMPLETE  # 既无 status 也无 ok：缺证据，不能当通过
+
+
+def _check_totals(checks):
+    """统计 (failed, incomplete, requiredMissing) 三个检查列表。"""
+    failed, incomplete, required_missing = [], [], []
+    for check in checks or []:
+        if not isinstance(check, dict):
+            continue
+        status = _check_status(check)
+        if status == FAIL:
+            failed.append(check)
+        elif status == INCOMPLETE:
+            incomplete.append(check)
+            if check.get("required", True):
+                required_missing.append(check)
+    return failed, incomplete, required_missing
+
+
+def _report_count(report, key):
+    """读取报告里的整数计数；bool 按 0/1 处理，其余类型视为报告畸形。"""
+    value = report.get(key, 0)
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f"{key} 不能为负：{value}")
+        return value
+    raise ValueError(f"{key} 不是整数：{value!r}")
+
+
+# ---------------------------------------------------------------- doctor
+
+def cmd_doctor(args):
+    critical = 0
+    com_ok = False
+    print("1) Python")
+    print(f"  版本 {platform.python_version()}，平台 {platform.platform()}")
+    if sys.version_info < (3, 9):
+        _fail("需要 Python 3.9 或更高")
+        critical += 1
+    else:
+        _ok("版本满足要求")
+
+    print("2) 依赖")
+    missing = []
+    for module, label in (("pptx", "python-pptx"), ("PIL", "Pillow"),
+                          ("matplotlib", "matplotlib"), ("pymupdf", "PyMuPDF")):
+        try:
+            __import__(module)
+            _ok(label)
+        except Exception:
+            _fail(f"{label} 未安装")
+            missing.append(label)
+    critical += len(missing)
+    try:
+        __import__("win32com.client")
+        _ok("pywin32（动画写入与 COM 校验）")
+        com_import = True
+    except Exception:
+        _warn("pywin32 未安装：可以建页和渲染，但不能写动画")
+        com_import = False
+
+    print("3) PowerPoint（动画与高保真渲染）")
+    if platform.system() != "Windows":
+        _warn("非 Windows：动画写入与 COM 校验不可用，改用 LibreOffice 渲染")
+    elif not com_import:
+        _warn("跳过：pywin32 未安装")
+    else:
+        app = None
+        try:
+            import win32com.client as win32
+            app = win32.DispatchEx("PowerPoint.Application")
+        except Exception as exc:
+            _fail(f"PowerPoint COM 打不开：{exc}")
+            _warn("动画会被跳过；静态建页仍可用")
+        else:
+            try:
+                app.Quit()
+            except Exception as exc:
+                # Quit 失败不能静默 pass：记录诊断并计入 doctor 失败（rc=1），
+                # 但不强制结束其他 PowerPoint 进程，避免误杀用户正在编辑的窗口。
+                _fail(f"PowerPoint COM 已打开但无法正常退出：{type(exc).__name__}: {exc}")
+                _warn("请手动关闭该 PowerPoint 实例；本检查不会结束其他 PowerPoint 进程")
+                critical += 1
+            else:
+                _ok("PowerPoint COM 可用")
+                com_ok = True
+
+    print("4) 字体")
+    try:
+        import logging
+        logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+        from matplotlib import font_manager
+        families = ["Noto Sans SC", "Bahnschrift", "Noto Serif SC", "Georgia",
+                    "Microsoft YaHei", "Calibri"]
+        for name in families:
+            try:
+                font_manager.findfont(font_manager.FontProperties(family=name),
+                                      fallback_to_default=False)
+                _ok(name)
+            except Exception:
+                _warn(f"{name} 未找到（主题或图表会自动回退）")
+    except Exception as exc:
+        _warn(f"字体检查跳过：{exc}")
+
+    print("5) 技能自带素材与母版")
+    assets_to_check = [
+        *(f"assets/themes/{t}.json" for t in THEMES),
+        *(f"assets/templates/{t}.pptx" for t in THEMES),
+        "assets/motion/choreography.json",
+        "assets/motion/restrained.json",
+        "assets/motion/energetic.json",
+        "assets/icons/tabler_paths.json",
+        "assets/brief.sample.json",
+    ]
+    for rel in assets_to_check:
+        path = os.path.join(ROOT, rel)
+        if os.path.exists(path):
+            _ok(rel)
+        else:
+            _fail(f"缺失 {rel}（技能目录不完整）")
+            critical += 1
+
+    try:
+        import theme_lint
+        for t in THEMES:
+            t_path = os.path.join(ROOT, "assets", "themes", f"{t}.json")
+            if os.path.exists(t_path):
+                ok_lint, msgs_lint = theme_lint.lint_theme(t_path)
+                if ok_lint:
+                    _ok(f"theme_lint: {t}")
+                else:
+                    _fail(f"theme_lint 对比度未达标：{t}")
+                    for line in msgs_lint:
+                        if "[fail]" in line:
+                            print("   ", line.strip())
+                    critical += 1
+    except Exception as exc:
+        _warn(f"theme_lint 检查跳过：{exc}")
+
+    print("6) 可选：LibreOffice 兜底渲染")
+    soffice = (
+        (shutil.which("soffice.com") if os.name == "nt" else None)
+        or shutil.which("soffice")
+        or next(
+            (p for p in (
+                r"C:\Program Files\LibreOffice\program\soffice.com",
+                r"C:\Program Files\LibreOffice\program\soffice.exe",
+                r"C:\Program Files (x86)\LibreOffice\program\soffice.com",
+                r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+                "/usr/bin/soffice",
+                "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+            ) if os.path.exists(p)),
+            None,
+        )
+    )
+    if soffice:
+        _ok(soffice)
+    else:
+        _warn("未找到 LibreOffice；没有 PowerPoint 时无法渲染")
+
+    print("7) 可插拔模板库（方案 B）")
+    try:
+        from template_providers import PROVIDER_REGISTRY, default_template_home
+        home_dir = default_template_home()
+        _ok("已注册 Provider：" + ", ".join(sorted(PROVIDER_REGISTRY)))
+        lib_dir = os.path.join(home_dir, "library")
+        count = (
+            sum(1 for d in os.listdir(lib_dir) if os.path.isfile(os.path.join(lib_dir, d, "template.pptx")))
+            if os.path.isdir(lib_dir) else 0
+        )
+        _ok(f"全局模板库：{home_dir}（已入库 {count} 套）")
+    except Exception as exc:
+        _warn(f"模板库检查异常：{exc}")
+
+    print()
+    if missing:
+        print(f"先补齐依赖：pip install {' '.join(missing)}")
+    if critical:
+        print(f"有 {critical} 项关键检查未通过，先按上面的提示修复。")
+        return 1
+    if com_ok:
+        print("环境完整：建页、动画、校验、渲染都可用。")
+    else:
+        print("环境可用（静态）：建页与渲染可以跑，动画暂不可用。")
+    print(f"下一步：python \"{_sibling('guide.py')}\" demo")
+    return 0
+
+
+# ---------------------------------------------------------------- demo
+
+def cmd_demo(args):
+    outdir = os.path.abspath(args.out)
+    os.makedirs(outdir, exist_ok=True)
+    brief = os.path.join(ROOT, "assets", "brief.sample.json")
+    deck = os.path.join(outdir, "demo.pptx")
+    inventory = os.path.join(outdir, "build", "deck_shapes.json")
+    spec_path = os.path.join(outdir, "build", "anim_spec.json")
+
+    # 契约 §2.2：示例简报是只读输入，不能与本次任何一个输出指向同一文件
+    safeio.require_distinct(
+        [(brief, deck), (brief, inventory), (brief, spec_path)],
+        context="guide demo")
+
+    import build_deck
+    import motion_spec
+    import inspect_deck
+    import render_qa
+
+    print(f"[1/5] 建页 -> {deck}")
+    build_deck.build(brief, deck)
+
+    if getattr(args, "static_only", False):
+        print("[2/3] 静态严格校验（--static-only：动效与 COM 登记为 EXEMPT）")
+        checks = inspect_deck.inspect(deck, static_only=True)
+        failed, incomplete, required_missing = _check_totals(checks)
+        if failed or incomplete:
+            _fail(f"静态校验未通过：failed={len(failed)} incomplete={len(incomplete)}")
+            return 1
+        _ok("静态结构/占位/告警校验通过")
+        print("[3/3] 渲染")
+        engine = "powerpoint" if platform.system() == "Windows" else "libreoffice"
+        try:
+            render_qa.render(deck, os.path.join(outdir, "qa"), engine=engine)
+        except Exception as exc:
+            if engine == "powerpoint":
+                try:
+                    render_qa.render(deck, os.path.join(outdir, "qa"), engine="libreoffice")
+                except Exception as exc2:
+                    _fail(f"渲染失败：{type(exc2).__name__}: {exc2}")
+                    return 1
+            else:
+                _fail(f"渲染失败：{type(exc).__name__}: {exc}")
+                return 1
+        print(f"完成（静态交付模式）。打开：{deck}")
+        return 0
+
+    print("[2/5] 生成动效规格")
+    with open(inventory, "r", encoding="utf-8") as fh:
+        inventory_data = json.load(fh)
+    with open(os.path.join(ROOT, "assets", "motion", "restrained.json"), "r",
+              encoding="utf-8") as fh:
+        profile = json.load(fh)
+    spec = motion_spec.build(inventory_data, profile)
+    safeio.atomic_write_json(spec_path, spec, backup_suffix=".pre-guide")
+    print(f"      {sum(len(s['effects']) for s in spec['slides'])} 个效果")
+
+    print("[3/5] 写入动画")
+    try:
+        import motion_apply
+        applied, warnings = motion_apply.apply_spec(
+            deck, spec, os.path.splitext(deck)[0] + ".pre-anim.pptx",
+            spec_path=spec_path)
+    except Exception as exc:
+        # 契约 §5.2 F14：动画写入失败必须非零退出并说明原因，不能降级成警告后报“完成”
+        _fail(f"动画写入失败：{type(exc).__name__}: {exc}")
+        print("      静态页面已生成，但没有动画；"
+              "在装有 PowerPoint 的 Windows 上重跑本命令")
+        return 1
+    print(f"      写入 {applied} 个效果")
+    for warning in warnings or []:
+        print(f"      [warn] {warning}")
+
+    print("[4/5] 严格校验")
+    checks = inspect_deck.inspect(deck, spec_path)
+    failed, incomplete, required_missing = _check_totals(checks)
+    if failed:
+        names = [str(c.get("name", "?")) for c in failed]
+        _fail(f"严格校验失败 {len(failed)} 项：{', '.join(names) or '见报告'}")
+    elif incomplete:
+        names = [str(c.get("name", "?"))
+                 for c in (required_missing or incomplete)]
+        _fail(f"严格校验未完成 {len(incomplete)} 项（缺证据，不能算通过）："
+              f"{', '.join(names) or '见报告'}")
+    else:
+        _ok("严格校验通过")
+
+    print("[5/5] 渲染")
+    try:
+        render_qa.render(deck, os.path.join(outdir, "qa"))
+    except Exception as exc:
+        # 契约 §5.1：外部工具失败转成失败，不能打一行警告后照常宣告完成
+        _fail(f"渲染失败：{type(exc).__name__}: {exc}")
+        return 1
+
+    print()
+    if failed or incomplete:
+        _fail("演示流程没有全部通过；先按上面的失败项修复，再重跑")
+        return 1
+    print(f"完成。打开：{deck}")
+    print(f"页面预览：{os.path.join(outdir, 'qa')}")
+    print(f"看懂结构后，用 init 生成你自己的简报：python \"{_sibling('guide.py')}\" init")
+    return 0
+
+
+# ---------------------------------------------------------------- init
+
+def _agenda_items():
+    return [
+        {"title": "结论先行", "sub": "先给判断，再给证据"},
+        {"title": "关键数字", "sub": "三到五个指标足够"},
+        {"title": "原因拆解", "sub": "一条主因，两条辅因"},
+        {"title": "下一步", "sub": "可执行、可验证"},
+    ]
+
+
+def _content_page(kind, index):
+    tag = f"第 {index} 页"
+    if kind == "kpis":
+        return {
+            "archetype": "kpis", "kicker": "Key Numbers", "title": "三个数字先看结论",
+            "items": [
+                {"label": "指标一", "value": "00.0", "unit": "%", "note": "一句话说明它意味着什么"},
+                {"label": "指标二", "value": "0.00", "unit": "次", "note": "一句话说明它意味着什么"},
+                {"label": "指标三", "value": "0.0", "unit": "%", "note": "一句话说明它意味着什么"},
+            ],
+            "footnote": f"{tag}：把占位数字换成你的真实数据",
+        }
+    if kind == "split":
+        return {
+            "archetype": "split", "kicker": "Evidence", "title": "一页只讲一个判断",
+            "body_heading": "读图要点",
+            "body": "把这一页的结论写成一句话，再用图或照片证明它。",
+            "blocks": [
+                {"h": "第一层", "t": "先描述现象：发生了什么。"},
+                {"h": "第二层", "t": "再解释原因：为什么会这样。"},
+            ],
+            "callout": "结论：把这句话换成你的判断。",
+            "footnote": f"{tag}：在页面里加 chart 或 image 就会自动排图",
+        }
+    if kind == "process":
+        return {
+            "archetype": "process", "kicker": "Actions", "title": "三条动作，按优先级推进",
+            "steps": [
+                {"h": "动作一", "t": "写清楚谁来做、什么时候做完。"},
+                {"h": "动作二", "t": "写清楚衡量标准和验收口径。"},
+                {"h": "动作三", "t": "写清楚失败时怎么回退。"},
+            ],
+            "footnote": f"{tag}：动作要能被下个周期的数字验证",
+        }
+    if kind == "compare":
+        return {
+            "archetype": "compare", "kicker": "Comparison", "title": "两个方案怎么选",
+            "heads": ["方案 A", "方案 B"],
+            "rows": [
+                {"label": "成本", "a": "低", "b": "中"},
+                {"label": "见效", "a": "慢", "b": "快"},
+                {"label": "风险", "a": "可控", "b": "较高"},
+            ],
+            "footnote": f"{tag}：对比页只留三个维度，多了没人看",
+        }
+    if kind == "timeline":
+        return {
+            "archetype": "timeline", "kicker": "Roadmap", "title": "接下来怎么走",
+            "items": [
+                {"phase": "Q1", "text": "完成第一步"},
+                {"phase": "Q2", "text": "验证关键假设"},
+                {"phase": "Q3", "text": "扩大有效动作"},
+                {"phase": "Q4", "text": "复盘并滚动下一轮"},
+            ],
+            "footnote": f"{tag}：每个节点都要有一个可交付物",
+        }
+    if kind == "section":
+        return {
+            "archetype": "section", "number": "02", "title": "第二部分",
+            "subtitle": "把这一部分要回答的问题写在这里",
+        }
+    if kind == "quote":
+        return {
+            "archetype": "quote",
+            "quote": "把最有力量的一句核心判断或金句放在这里。",
+            "attribution": "发言人 / 会议纪要",
+        }
+    if kind == "bignumber":
+        return {
+            "archetype": "bignumber", "kicker": "Focus", "title": "用一个焦点数字定调",
+            "value": "72", "unit": "%", "label": "核心指标说明",
+            "text": "解释这个数字背后的决定性原因与业务含义。",
+            "note": f"{tag}：统计口径与周期",
+        }
+    if kind == "grid":
+        return {
+            "archetype": "grid", "kicker": "Breakdown", "title": "多维度并行展示",
+            "items": [
+                {"h": "维度一", "t": "简明结论放在这里。"},
+                {"h": "维度二", "t": "简明结论放在这里。"},
+                {"h": "维度三", "t": "简明结论放在这里。"},
+            ],
+            "footnote": f"{tag}：grid 支持 2-6 张卡片并可带图",
+        }
+    if kind == "matrix":
+        return {
+            "archetype": "matrix", "kicker": "Matrix", "title": "四象限取舍与定位",
+            "x_label": "可行性（低 → 高）", "y_label": "影响度", "highlight": 1,
+            "quadrants": [
+                {"h": "左上象限", "t": "高影响但低可行，先做前提拆解。"},
+                {"h": "右上象限（重点）", "t": "高影响高可行，优先投入资源。"},
+                {"h": "左下象限", "t": "双低象限，暂缓或淘汰。"},
+                {"h": "右下象限", "t": "低影响高可行，标准化处理。"},
+            ],
+            "footnote": f"{tag}：highlight 取 0..3 高亮重点象限",
+        }
+    if kind == "steps":
+        return {
+            "archetype": "steps", "kicker": "Steps", "title": "分步实施路径",
+            "steps": [
+                {"h": "第一步", "t": "明确输入边界与验收标准。"},
+                {"h": "第二步", "t": "按阶段推进核心任务并产出中间产物。"},
+                {"h": "第三步", "t": "对照核查清单完成校验与交付。"},
+            ],
+            "takeaway": "把实施步骤压缩到 3–5 步，每步一句话说明产出。",
+            "footnote": f"{tag}：步骤页适合展示先后顺序与执行路径",
+        }
+    return {
+        "archetype": "bullets", "kicker": "Points", "title": "这一页要说明什么",
+        "takeaway": "一句话结论放在最上面。",
+        "items": [
+            {"h": "要点一", "t": "一句完整的话，不要只写名词。"},
+            {"h": "要点二", "t": "一句完整的话，不要只写名词。"},
+            {"h": "要点三", "t": "一句完整的话，不要只写名词。"},
+        ],
+        "footnote": f"{tag}：要点页适合解释，不适合堆数字",
+    }
+
+
+CONTENT_CYCLE = ("kpis", "bullets", "process", "compare", "timeline", "split",
+                 "bignumber", "grid", "matrix", "quote", "steps")
+
+
+def _section_slots(content):
+    """返回插入章节页的正文索引：避开第一条议程页和最后一个正文位（F18）。
+
+    章节页占掉一个正文位；若它正好落在最后一个正文位（如 pages=10 时的 i=7），
+    收尾页前就没有任何正文内容，读起来像断章。这里把这种章节页提前一格。
+    """
+    if content <= 4:
+        return ()
+    slots = []
+    for slot in (3, 7):
+        if slot >= content:
+            continue
+        if slot == content - 1:  # 最后一个正文位不能是章节页
+            slot = content - 2
+        if slot < 1 or slot == content - 1 or slot in slots:
+            continue
+        slots.append(slot)
+    return tuple(sorted(slots))
+
+
+def _make_brief(title, subtitle, pages, theme, template):
+    content = max(1, pages - 2)  # 封面 + 收尾各占一页
+    body = []
+    section_no = 0
+    numerals = "一二三四五六七八九十"
+    section_slots = _section_slots(content)
+    for i in range(content):
+        kind = CONTENT_CYCLE[i % len(CONTENT_CYCLE)]
+        if i == 0:
+            body.append({
+                "archetype": "agenda", "kicker": "Agenda", "title": "今天讲四件事",
+                "items": _agenda_items(),
+            })
+            continue
+        if i in section_slots:
+            section_no += 1
+            page = _content_page("section", i + 2)
+            page["number"] = f"{section_no:02d}"
+            page["title"] = f"第{numerals[min(section_no, len(numerals)) - 1]}部分"
+            body.append(page)
+            continue
+        body.append(_content_page(kind, i + 2))
+    brief = {
+        "meta": {"title": title, "subject": subtitle, "author": ""},
+        "slide": {"width_pt": 960, "height_pt": 540},
+        "theme": "from-template" if template else theme,
+        "page_numbers": True,
+        "pages": [
+            {
+                "archetype": "cover", "kicker": "Report", "title": title,
+                "subtitle": subtitle,
+                "meta": ["汇报人：＿＿＿＿", "日期：＿＿＿＿"],
+            },
+            *body,
+            {
+                "archetype": "closing", "title": "结论回扣主题",
+                "lines": ["把最重要的判断再说一遍", "给出一个明确的下一步"],
+                "advice": "谢谢，欢迎提问",
+            },
+        ],
+    }
+    if template:
+        brief["template"] = os.path.abspath(template)
+    return brief
+
+
+def cmd_init(args):
+    global FORCE_DEFAULTS
+    FORCE_DEFAULTS = bool(args.yes)
+
+    # 先校验互斥选项，避免先问完主题再说“不能用”（F17）
+    template = args.template
+    if template and not os.path.exists(template):
+        _fail(f"模板不存在：{template}")
+        return 1
+    # F17：模板模式下主题由母版决定；既不再询问，也不接受随后被丢弃的 --theme
+    if template and args.theme:
+        _fail(f"--template 已指定（{template}），主题由模板决定；"
+              "请去掉 --theme，或不用 --template")
+        return 1
+
+    title = args.title or _ask("标题", "示例：季度经营复盘", str)
+    subtitle = args.subtitle or _ask("副标题（可留空）", "副标题：一句话说明这份材料回答什么问题", str)
+    pages = args.pages or _ask("目标页数（3–40）", 8, int)
+    pages = max(3, min(40, int(pages)))
+
+    theme = args.theme or "swiss-modern"
+
+    outdir = os.path.abspath(args.out)
+    brief_path = os.path.join(outdir, "brief.json")
+    # 契约 §2.2：模板是只读输入，不能与本次写出的简报指向同一文件
+    if template:
+        try:
+            safeio.require_distinct(
+                [(template, brief_path)], context="guide init")
+        except safeio.PathConflictError as exc:
+            _fail(str(exc))
+            return 1
+    os.makedirs(outdir, exist_ok=True)
+    if os.path.exists(brief_path) and not args.force:
+        _fail(f"{brief_path} 已存在；加 --force 覆盖，或换一个 --out")
+        return 1
+
+    brief = _make_brief(title, subtitle, pages, theme, template)
+    # 契约 §3.2：单份生成产物原子写，覆盖旧简报前先备份
+    backup = safeio.atomic_write_json(
+        brief_path, brief, backup_suffix=".pre-guide")
+    if backup:
+        print(f"[ok] 旧简报已备份：{backup}")
+
+    deck = os.path.join(outdir, "deck.pptx")
+    search_dir = os.path.join(outdir, "build", "tpl_search")
+    print(f"[ok] 简报已写入 {brief_path}  （{len(brief['pages'])} 页）")
+    print()
+    print("这份简报是占位内容，请先逐页替换成真实材料（pages 数组里的 title / body / items / steps）。")
+    print()
+    print("下一步（第 2 步：检索候选模板并交由人工看图确认选定）：")
+    print(f"  python {_quote(_sibling('template_hub.py'))} search --q {_quote(title)} --source all --limit 20 --out {_quote(search_dir)}")
+    print(f"  # 查看 {os.path.join(search_dir, 'candidates_contact.jpg')}，由用户确认编号后再拉取：")
+    print(f"  python {_quote(_sibling('template_hub.py'))} fetch --from-search {_quote(os.path.join(search_dir, 'candidates.json'))} --pick <用户确认编号>")
+    print()
+    print("确认模板后建页与加动效：")
+    print(f"  python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief_path)} --template-id <template_id> --out {_quote(deck)}")
+    print(f"  python {_quote(_sibling('morph_first.py'))} --deck {_quote(deck)} --inventory {_quote(os.path.join(outdir, 'build', 'deck_shapes.json'))} --out {_quote(os.path.join(outdir, 'deck_morph_anim.pptx'))} --work {_quote(os.path.join(outdir, 'build', 'morph_first'))}")
+    return 0
+
+
+# ---------------------------------------------------------------- ingest / outline (Step 0)
+
+def cmd_ingest(args):
+    import ingest_source
+
+    outdir = os.path.abspath(args.out)
+    res = ingest_source.ingest(
+        args.input,
+        outdir,
+        min_image_px=args.min_image_px,
+        max_images=args.max_images,
+    )
+    if args.outline:
+        ingest_source.generate_outline(outdir, title=args.title, target_pages=args.target_pages)
+    else:
+        print()
+        print("下一步（生成逐页策略蓝图 design_spec.md）：")
+        print(f"  python {_quote(_sibling('guide.py'))} outline --out {_quote(outdir)}")
+    return 0
+
+
+def cmd_outline(args):
+    import ingest_source
+
+    outdir = os.path.abspath(args.out)
+    res = ingest_source.generate_outline(
+        outdir,
+        title=args.title,
+        target_pages=args.target_pages,
+    )
+    print()
+    print(f"请审阅策略蓝图：{res['markdown']}")
+    print("确认结构后，编写或初始化简报 brief.json：")
+    print(f"  python {_quote(_sibling('guide.py'))} init --out {_quote(outdir)}")
+    return 0
+
+
+# ---------------------------------------------------------------- next
+
+def _find_deck(outdir):
+    morph_deck = os.path.join(outdir, "deck_morph_anim.pptx")
+    preferred = os.path.join(outdir, "deck.pptx")
+    if os.path.exists(morph_deck) and (not os.path.exists(preferred) or _mtime(morph_deck) >= _mtime(preferred)):
+        return morph_deck
+    if os.path.exists(preferred):
+        return preferred
+    candidates = []
+    for path in glob.glob(os.path.join(outdir, "*.pptx")):
+        name = os.path.basename(path)
+        if ".pre-anim" in name or ".pre-morph" in name or ".work" in name:
+            continue
+        candidates.append(path)
+    candidates.sort(key=os.path.getmtime, reverse=True)
+    return candidates[0] if candidates else None
+
+
+def _mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _has_animations(deck):
+    try:
+        from pptx import Presentation
+        from pptx.oxml.ns import qn
+        prs = Presentation(deck)
+        return any(True for slide in prs.slides for _ in slide._element.iter(qn("p:spTgt")))
+    except Exception:
+        return False
+
+
+def _template_info_of(brief_path):
+    try:
+        with open(brief_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        template_id = (data.get("templateId") or "").strip() or None
+        template = data.get("template")
+        if template and not os.path.isabs(template):
+            template = os.path.join(os.path.dirname(os.path.abspath(brief_path)), template)
+        template = template if template and os.path.exists(template) else None
+        title = ((data.get("meta") or {}).get("title") or "").strip()
+        return template_id, template, title
+    except Exception:
+        return None, None, ""
+
+
+def cmd_next(args):
+    outdir = os.path.abspath(args.out)
+    brief = os.path.join(outdir, "brief.json")
+    deck = _find_deck(outdir)
+    inventory = os.path.join(outdir, "build", "deck_shapes.json")
+    spec = os.path.join(outdir, "build", "anim_spec.json")
+    audit = os.path.join(outdir, "build", "audit.json")
+    qa = os.path.join(outdir, "qa")
+    search_dir = os.path.join(outdir, "build", "tpl_search")
+    candidates_json = os.path.join(search_dir, "candidates.json")
+    contact_jpg = os.path.join(search_dir, "candidates_contact.jpg")
+
+    source_bundle = os.path.join(outdir, "source", "source_bundle.md")
+    design_spec = os.path.join(outdir, "source", "design_spec.md")
+
+    if not os.path.exists(brief):
+        if os.path.exists(source_bundle) and not os.path.exists(design_spec):
+            print("下一步（Step 0 · 生成策略蓝图）：源文档已解析，先生成逐页策略蓝图 design_spec.md")
+            print(f"  python {_quote(_sibling('guide.py'))} outline --out {_quote(outdir)}")
+            return 0
+        if os.path.exists(design_spec):
+            print("下一步（Step 1 · 编写简报）：已生成策略蓝图，请审阅后编写 brief.json")
+            print(f"  蓝图：{design_spec}")
+            print(f"  或生成骨架：python {_quote(_sibling('guide.py'))} init --out {_quote(outdir)}")
+            return 0
+        print("还没有简报。如果有 PDF/DOCX/PPTX/网页源材料，可先执行 Step 0 解析：")
+        print(f"  python {_quote(_sibling('guide.py'))} ingest --input <源文档路径或URL> --out {_quote(outdir)} --outline")
+        print("或者直接生成一份起点简报：")
+        print(f"  python {_quote(_sibling('guide.py'))} init --out {_quote(outdir)}")
+        return 0
+
+    template_id, template, brief_title = _template_info_of(brief)
+    if not deck and not template_id and not template:
+        if not os.path.exists(candidates_json):
+            query = brief_title or "商务 汇报"
+            print("下一步（第 2 步 · 选模）：先检索候选模板并生成预览联系表，再交由人工确认")
+            print(
+                f"  python {_quote(_sibling('template_hub.py'))} search --q {_quote(query)} "
+                f"--source all --limit 20 --out {_quote(search_dir)}"
+            )
+            return 0
+        print("下一步（第 2 步 · 人工确认选模）：请查看候选联系表并选定模板编号，再执行拉取")
+        print(f"  联系表：{contact_jpg}")
+        print(
+            f"  python {_quote(_sibling('template_hub.py'))} fetch "
+            f"--from-search {_quote(candidates_json)} --pick <用户确认的编号或ID>"
+        )
+        print("拉取后把得到的 templateId 写入 brief.json 或通过 --template-id 传给 build_deck.py。")
+        return 0
+
+    build_cmd = f"python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief)} --out {_quote(os.path.join(outdir, 'deck.pptx'))}"
+    if template_id:
+        build_cmd += f" --template-id {_quote(template_id)}"
+    elif template:
+        build_cmd += f" --template {_quote(template)}"
+
+    if not deck or not os.path.exists(inventory) or _mtime(brief) > _mtime(deck):
+        print("下一步：建页")
+        print(f"  {build_cmd}")
+        return 0
+
+    static_only = bool(getattr(args, "static_only", False))
+    if static_only:
+        audit_cmd = (
+            f"python {_quote(_sibling('inspect_deck.py'))} "
+            f"--deck {_quote(deck)} --static-only --json {_quote(audit)}"
+        )
+        if not os.path.exists(audit) or _mtime(deck) > _mtime(audit):
+            print("下一步（静态交付模式）：严格校验")
+            print(f"  {audit_cmd}")
+            return 0
+    else:
+        if not os.path.exists(spec) or _mtime(inventory) > _mtime(spec):
+            print("下一步：生成动效规格")
+            print(f"  python {_quote(_sibling('motion_spec.py'))} --inventory {_quote(inventory)} --out {_quote(spec)}")
+            return 0
+
+        if not _has_animations(deck) or _mtime(spec) > _mtime(deck):
+            print("下一步：写入动画（会先备份原文件）")
+            print(f"  python {_quote(_sibling('motion_apply.py'))} --deck {_quote(deck)} --spec {_quote(spec)}")
+            return 0
+
+        if not os.path.exists(audit) or _mtime(deck) > _mtime(audit):
+            print("下一步：严格校验")
+            print(f"  python {_quote(_sibling('inspect_deck.py'))} --deck {_quote(deck)} --spec {_quote(spec)} --json {_quote(audit)}")
+            return 0
+
+        audit_cmd = (f"python {_quote(_sibling('inspect_deck.py'))} "
+                     f"--deck {_quote(deck)} --spec {_quote(spec)} "
+                     f"--json {_quote(audit)}")
+    try:
+        with open(audit, "r", encoding="utf-8") as fh:
+            report = json.load(fh)
+    except (OSError, ValueError) as exc:
+        # F15：audit.json 读取/解析失败 = FAIL，绝不能当成 failed=0 继续放行
+        _fail(f"校验报告读不了：{audit}：{exc}")
+        print("下一步：重新跑严格校验，覆盖这份 audit.json")
+        print(f"  {audit_cmd}")
+        return 1
+    if not isinstance(report, dict):
+        _fail(f"校验报告格式不对：顶层应为 JSON 对象，得到 {type(report).__name__}")
+        print("下一步：重新跑严格校验，覆盖这份 audit.json")
+        print(f"  {audit_cmd}")
+        return 1
+    try:
+        failed = _report_count(report, "failed")
+        incomplete = _report_count(report, "incomplete")
+    except ValueError as exc:
+        _fail(f"校验报告字段畸形：{exc}")
+        print("下一步：重新跑严格校验，覆盖这份 audit.json")
+        print(f"  {audit_cmd}")
+        return 1
+    deliverable = report.get("deliverable")
+    if deliverable is not None and not isinstance(deliverable, bool):
+        _fail(f"校验报告字段畸形：deliverable 应为布尔值，得到 {deliverable!r}")
+        print("下一步：重新跑严格校验，覆盖这份 audit.json")
+        print(f"  {audit_cmd}")
+        return 1
+    skipped = report.get("skipped") or []
+    if not isinstance(skipped, list):
+        _fail(f"校验报告字段畸形：skipped 应为列表，得到 {skipped!r}")
+        print("下一步：重新跑严格校验，覆盖这份 audit.json")
+        print(f"  {audit_cmd}")
+        return 1
+
+    if failed > 0:
+        failed_names = [str(c.get("name", "?"))
+                        for c in report.get("checks", [])
+                        if isinstance(c, dict) and _check_status(c) == FAIL]
+        print(f"校验还有 {failed} 项失败：{', '.join(failed_names) or '见 audit.json'}")
+        print("修好后重跑：")
+        print(f"  {audit_cmd}")
+        # audit 已明确 FAIL：next 也是失败路径，退出码必须非零（契约 §0.3）。
+        return 1
+
+    # 红线 6 / 踩坑 §38：非 --static-only 模式下，绝不把 staticOnly=true 的静态审计当完整动效验收放行
+    if not static_only and report.get("staticOnly") is True:
+        print("校验报告来自 --static-only 静态交付模式，未覆盖动效与 COM 校验。")
+        print("若需完整动效交付，请补跑全量校验（或显式传 --static-only 继续静态流程）：")
+        print(f"  {audit_cmd}")
+        return 0
+
+    # F16：继续条件 = failed==0 且 incomplete==0（或 deliverable==true）；
+    # skipped 非空也说明有检查没执行，不能宣告流程跑完。
+    complete = (incomplete == 0 and not skipped)
+    if deliverable is not None:
+        complete = complete and deliverable
+    if not complete:
+        missing_names = [str(c.get("name", "?"))
+                         for c in report.get("checks", [])
+                         if isinstance(c, dict)
+                         and _check_status(c) == INCOMPLETE]
+        parts = []
+        if incomplete:
+            parts.append(f"{incomplete} 项未完成（INCOMPLETE）")
+        if skipped:
+            parts.append("跳过 " + ", ".join(str(item) for item in skipped))
+        if deliverable is False:
+            parts.append("deliverable=false")
+        print(f"校验还没完成：{'；'.join(parts) or '报告没有给出可交付结论'}")
+        if missing_names:
+            print(f"  缺证据的检查：{', '.join(missing_names[:6])}")
+        print("先补齐这些检查（例如装好 PowerPoint、补上 --spec），再重跑：")
+        print(f"  {audit_cmd}")
+        return 0
+
+    shots = glob.glob(os.path.join(qa, "slide-*.png"))
+    if not shots or _mtime(deck) > max(_mtime(p) for p in shots):
+        print("下一步：渲染并逐页检查")
+        eng_flag = " --engine libreoffice" if (static_only and platform.system() != "Windows") else ""
+        print(f"  python {_quote(_sibling('render_qa.py'))} --deck {_quote(deck)} --out {_quote(qa)}{eng_flag}")
+        return 0
+
+    print("流程已经跑完：")
+    print(f"  成稿  {deck}")
+    print(f"  预览  {qa}")
+    print("交付前过一遍 references/qa-checklist.md；改内容后从 build 重新开始。")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="adaptive-pptx-deck 新手引导")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("doctor", help="检查环境与依赖")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("ingest", help="Step 0：解析 PDF/DOCX/PPTX/HTML/URL/MD 为统一源包与数据台账")
+    p.add_argument("--input", "-i", action="append", required=True, help="源文件路径或 URL（可多次传入）")
+    p.add_argument("--out", default="out", help="输出根目录（产物写入 <out>/source/）")
+    p.add_argument("--min-image-px", type=int, default=150, help="过滤小图的最小边长像素（默认 150）")
+    p.add_argument("--max-images", type=int, default=60, help="最多提取的源图片数量（默认 60）")
+    p.add_argument("--outline", action="store_true", help="解析完成后直接生成 design_spec.md")
+    p.add_argument("--title", help="策略蓝图标题（配合 --outline 使用）")
+    p.add_argument("--target-pages", type=int, help="目标页数建议（配合 --outline 使用）")
+    p.set_defaults(func=cmd_ingest)
+
+    p = sub.add_parser("outline", help="Step 0：基于 source/ 生成逐页策略蓝图 design_spec.md")
+    p.add_argument("--out", default="out", help="输出根目录（读取 <out>/source/）")
+    p.add_argument("--title", help="演示文稿标题（可选）")
+    p.add_argument("--target-pages", type=int, help="目标页数建议（可选）")
+    p.set_defaults(func=cmd_outline)
+
+    p = sub.add_parser("demo", help="用内置示例跑通全链路")
+    p.add_argument("--out", default="out/demo")
+    p.add_argument("--static-only", action="store_true", help="跨平台静态交付模式（跳过动画写入，COM 记 EXEMPT）")
+    p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser("init", help="生成一份起点简报")
+    p.add_argument("--out", default="out")
+    p.add_argument("--title")
+    p.add_argument("--subtitle")
+    p.add_argument("--pages", type=int)
+    p.add_argument("--theme", choices=THEMES)
+    p.add_argument("--template", help="用现有 .pptx 作为母版")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("-y", "--yes", action="store_true", help="全部用默认值，不交互")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("next", help="根据已有产物提示下一步")
+    p.add_argument("--out", default="out")
+    p.add_argument("--static-only", action="store_true", help="跨平台静态交付模式")
+    p.set_defaults(func=cmd_next)
+
+    args = ap.parse_args(argv)
+    try:
+        result = args.func(args)
+    except Exception as exc:
+        # 契约 §0.2：库异常在这里转成 [fail] + 退出码 1，不把 traceback 抛给新手
+        _fail(f"{type(exc).__name__}: {exc}")
+        return 1
+    return 0 if result is None else int(result)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
