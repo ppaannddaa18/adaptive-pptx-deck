@@ -475,7 +475,8 @@ def main(argv=None):
             for label, rpath in (("inspect", inspect_json), ("morph_audit", morph_audit_json)):
                 if os.path.isfile(rpath):
                     try:
-                        rep = json.loads(open(rpath, "r", encoding="utf-8").read())
+                        with open(rpath, "r", encoding="utf-8") as _fh:
+                            rep = json.load(_fh)
                         if rep.get("deliverable") is False:
                             miss = rep.get("requiredMissing") or []
                             print(f"[warn] {label} 报告 deliverable=false（requiredMissing={miss[:6]}），尚不可交付")

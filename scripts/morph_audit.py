@@ -461,8 +461,8 @@ def audit(plan, deck=None, plan_path=None, use_com=True, inspect_path=None,
         return checks
 
     try:
-        import win32com.client as win32
-        app = win32.DispatchEx("PowerPoint.Application")
+        import com_utils
+        app, had_open = com_utils.acquire_powerpoint()
         pres = None
         try:
             pres = app.Presentations.Open(deck, WithWindow=False, ReadOnly=True)
@@ -485,7 +485,13 @@ def audit(plan, deck=None, plan_path=None, use_com=True, inspect_path=None,
                     add(f"track_{name}_members", False, "members 为空")
                     continue
                 first = members[0]
-                has_source = (first - 1) in members
+                has_source = False
+                if first > 1:
+                    prev_shapes = pres.Slides(first - 1).Shapes
+                    has_source = any(
+                        str(prev_shapes.Item(pos).Name) == name
+                        for pos in range(1, prev_shapes.Count + 1)
+                    )
                 for index in members:
                     if index not in morph_slides:
                         continue
@@ -522,7 +528,7 @@ def audit(plan, deck=None, plan_path=None, use_com=True, inspect_path=None,
                 except Exception:
                     pass
             try:
-                app.Quit()
+                com_utils.safe_quit_powerpoint(app, had_open)
             except Exception:
                 pass
     except Exception as exc:

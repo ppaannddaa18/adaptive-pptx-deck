@@ -296,7 +296,8 @@ def _compare_details(frame, static_path):
     """
     if not os.path.exists(static_path):
         return None, "missing"
-    static = Image.open(static_path).convert("RGB")
+    with Image.open(static_path) as raw_static:
+        static = raw_static.convert("RGB")
     sw, sh = static.size
     if sh <= 0 or not (0.25 <= sw / float(sh) <= 4.0):
         return None, "bad_ratio"
@@ -615,8 +616,8 @@ def burst(rect, seconds, interval, hwnd=None, tight_s=0.0):
     ``tight_s`` 内的 sleep 为 0（抓屏本身约 40ms），用于 600ms Morph 窗口；
     之后恢复 ``interval``。默认 0，旧行为不变。
     """
-    frames, started, index = [], time.time(), 0
-    while time.time() - started < seconds:
+    frames, started, index = [], time.monotonic(), 0
+    while time.monotonic() - started < seconds:
         if hwnd is not None and index % 2 == 0:
             import win32gui
             if win32gui.GetForegroundWindow() != hwnd:
@@ -624,9 +625,9 @@ def burst(rect, seconds, interval, hwnd=None, tight_s=0.0):
             cur = tuple(int(v) for v in win32gui.GetWindowRect(hwnd))
             if any(abs(cur[i] - int(rect[i])) > 2 for i in range(4)):
                 raise RuntimeError(f"抓帧期间放映窗口位置变化 {cur} != {rect}，立即停止")
-        frames.append((int((time.time() - started) * 1000), grab(rect)))
+        frames.append((int((time.monotonic() - started) * 1000), grab(rect)))
         index += 1
-        time.sleep(0.0 if time.time() - started < tight_s else interval)
+        time.sleep(0.0 if time.monotonic() - started < tight_s else interval)
     return frames
 
 
@@ -737,20 +738,27 @@ def main(argv: list[str] | None = None) -> int:
             spec_delays = load_spec_delays(os.path.abspath(args.spec))
         except ProbeError as exc:
             _record_failure(metrics, None, str(exc))
+            try:
+                os.makedirs(out, exist_ok=True)
+                _write_metrics(path, metrics)
+            except Exception:
+                pass
             print(f"[fail] {exc}")
             return 1
 
     try:
-        import win32com.client as win32
+        import com_utils
+        import win32com.client as _win32_check  # noqa: F401
     except ImportError as exc:
         print(f"[fail] 需要 pywin32（win32com）才能抓帧：{exc!r}")
         return 1
 
     app = pres = show = None
+    had_open = False
     try:
         os.makedirs(out, exist_ok=True)
         mp._enable_dpi_awareness()
-        app = win32.DispatchEx("PowerPoint.Application")
+        app, had_open = com_utils.acquire_powerpoint()
         app.Visible = True
         pres = app.Presentations.Open(deck, WithWindow=True, ReadOnly=True)
         total = int(pres.Slides.Count)
@@ -858,21 +866,24 @@ def main(argv: list[str] | None = None) -> int:
                                 for index, value in zip(indices, residuals)}
                 phase_peak_median, phase_peak_max, motion_frames, phase_pairs = \
                     morph_phase_motion(arrays, indices, skip_phase, residual_map)
-                try:
-                    prev_boxes = slide_shape_boxes(pres, target - 1)
-                    cur_boxes = slide_shape_boxes(pres, target)
-                    slide_w = float(pres.PageSetup.SlideWidth)
-                    slide_h = float(pres.PageSetup.SlideHeight)
-                    motion_expected, pairs, max_shift = morph_motion_expected(
-                        prev_boxes, cur_boxes, slide_w, slide_h)
-                    notes.append(
-                        f"Morph 同名形状 {pairs} 对，最大位移/缩放 {max_shift:.4f}")
-                except ProbeError as exc:
-                    notes.append(str(exc))
-                    _record_failure(metrics, target, str(exc))
-                    motion_expected = None
-                    motion_ok = False
-                    motion_error = True
+                if target > 1:
+                    try:
+                        prev_boxes = slide_shape_boxes(pres, target - 1)
+                        cur_boxes = slide_shape_boxes(pres, target)
+                        slide_w = float(pres.PageSetup.SlideWidth)
+                        slide_h = float(pres.PageSetup.SlideHeight)
+                        motion_expected, pairs, max_shift = morph_motion_expected(
+                            prev_boxes, cur_boxes, slide_w, slide_h)
+                        notes.append(
+                            f"Morph 同名形状 {pairs} 对，最大位移/缩放 {max_shift:.4f}")
+                    except ProbeError as exc:
+                        notes.append(str(exc))
+                        _record_failure(metrics, target, str(exc))
+                        motion_expected = None
+                        motion_ok = False
+                        motion_error = True
+                else:
+                    notes.append("第 1 页无前页，跳过 Morph 形状位移比对")
                 if motion_ok is None:
                     motion_ok = judge_morph_motion_ok(
                         motion_expected, window_frames, motion_frames, contaminated)
@@ -996,7 +1007,7 @@ def main(argv: list[str] | None = None) -> int:
                 cleanup_errors.append(f"关闭演示文稿失败：{type(exc).__name__}: {exc}")
         if app is not None:
             try:
-                app.Quit()
+                com_utils.safe_quit_powerpoint(app, had_open)
             except Exception as exc:  # noqa: BLE001
                 cleanup_errors.append(f"退出 PowerPoint 失败：{type(exc).__name__}: {exc}")
         for message in cleanup_errors:

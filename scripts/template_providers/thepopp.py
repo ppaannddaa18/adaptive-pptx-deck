@@ -11,6 +11,7 @@ import html as html_lib
 import json
 import os
 import re
+import tempfile
 import time
 from typing import Any
 
@@ -129,11 +130,19 @@ class ThePoppProvider(TemplateProvider):
                     items.append(it)
 
         if items:
+            tmp_path = None
             try:
-                with open(cache_path, "w", encoding="utf-8") as fh:
+                os.makedirs(cache_dir, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(prefix=".popp_", suffix=".tmp", dir=cache_dir)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(items, fh, ensure_ascii=False, indent=2)
+                os.replace(tmp_path, cache_path)
             except OSError:
-                pass
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
         return items
 
     def search(

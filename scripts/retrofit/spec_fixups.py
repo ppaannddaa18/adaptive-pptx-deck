@@ -28,13 +28,19 @@ import json
 import os
 import sys
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SCRIPTS = os.path.dirname(_HERE)
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+import safeio  # noqa: E402
+
 DEFAULT_GESTURES = ("rise", "float", "rotate", "fly")
 TITLE_UNIT = "title"
 TITLE_FIELDS = ("delayMs", "durationMs", "effectId", "family", "effect", "direction")
 
 
 def load(path):
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:
         return json.load(fh)
 
 
@@ -117,6 +123,8 @@ def soften(eff):
     eff["family"] = "fade"
     eff["durationMs"] = max(0, min(duration_of(eff, 360), 360))
     eff["direction"] = None
+    eff["from"] = None
+    eff["gesture"] = False
     eff.pop("travel", None)
 
 
@@ -149,9 +157,10 @@ def apply_cohesion(usable, page, area, gestures, follow_ms):
                 soften(mover)
                 demoted += 1
 
-        # 规则 2：底板不是位移动画时，成员（含 zoom）一律软化为 Fade 并错峰跟随。
+        # 规则 2：底板不是位移动画时，剩余仍为位移动画的成员（含 zoom）一律软化为 Fade 并错峰跟随。
         if leader.get("family") not in gestures:
-            for mover in movers:
+            remaining_movers = [m for m in members if m.get("family") in gestures]
+            for mover in remaining_movers:
                 soften(mover)
                 mover["delayMs"] = max(0, delay_of(leader) + follow_ms)
                 followers += 1
@@ -387,15 +396,9 @@ def restore_diversity(spec, before_types, templates):
             if restored_here:
                 break
         if not restored_here and spare is not None:
-            # 整篇只剩「某一现存种类的最后一份」可改：覆盖它是等价交换，
-            # 种类数不变。改为在同一形状上追加一条恢复效果，保住原有种类。
-            page, effects, eff, key = spare
-            clone = dict(eff)
-            apply_motion(clone, family, effect_name, eid, template)
-            effects.append(clone)
-            used_shapes.add(key)
-            used_shapes.add((page, len(effects) - 1))
-            promoted.append((page, clone.get("shape"), eid))
+            # 禁止在同一形状上追加第二条入场动画（会导致放映闪烁与单形单入场契约违背）；
+            # 若全篇无安全可替换形状，只发告警提示人工调整。
+            warn(f"多样性回升跳过 effectId={eid}（无冗余可安全替换形状，避免同形双入场）")
         # 同一个 effectId 全篇只恢复一次就够；继续翻页会把它重复写回（F74）。
     return promoted
 
@@ -481,10 +484,8 @@ def main(argv=None):
     refresh_total_ms(spec)
 
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(spec, fh, ensure_ascii=False, indent=2)
-    except (OSError, TypeError, ValueError) as exc:
+        safeio.atomic_write_json(args.out, spec, backup_suffix=".pre-fixups")
+    except (safeio.SafeIOError, OSError, TypeError, ValueError) as exc:
         print(f"[fail] 写出失败：{exc}", file=sys.stderr)
         return 1
     print(f"[ok] 标题同拍 {synced} 处 · 单元降级 {demoted} · 跟随者改淡入 {followers} · "

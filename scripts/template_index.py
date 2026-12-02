@@ -873,6 +873,8 @@ def patch_index_review(
             raise ValueError(f"模板中没有第 {sno} 页")
         entry = by_no[sno]
         parts = [p.strip().lower() for p in right.split(":") if p.strip()]
+        if not parts:
+            raise ValueError(f"非法 --set-slide 格式（缺少类型）：{spec!r}")
         kind = parts[0]
         if kind in ("aux", "auxiliary"):
             entry["kind"] = "auxiliary"
@@ -901,8 +903,9 @@ def patch_index_review(
     data["editableSlideCount"] = sum(1 for s in slides_meta if not s.get("isAuxiliary"))
     safeio.atomic_write_json(idx_path, data)
 
-    # 同步更新同目录 meta.json 的 reviewed/slideCount，保证 template_hub list/search 状态一致
+    # 同步更新同目录 meta.json 与上层 catalog.json 的 reviewed/slideCount，保证 template_hub list/search 状态一致
     tdir = os.path.dirname(os.path.abspath(idx_path))
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
     meta_path = os.path.join(tdir, "meta.json")
     if os.path.isfile(meta_path):
         try:
@@ -912,8 +915,25 @@ def patch_index_review(
                 meta_obj["reviewed"] = True
             meta_obj["indexed"] = True
             meta_obj["slideCount"] = len(slides_meta)
-            meta_obj["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            meta_obj["updatedAt"] = now_iso
             safeio.atomic_write_json(meta_path, meta_obj)
+        except Exception:
+            pass
+    catalog_path = os.path.join(os.path.dirname(os.path.dirname(tdir)), "catalog.json")
+    tid = str(data.get("templateId") or os.path.basename(tdir))
+    if os.path.isfile(catalog_path):
+        try:
+            with open(catalog_path, "r", encoding="utf-8") as fh:
+                cat_obj = json.load(fh)
+            templates = cat_obj.get("templates")
+            if isinstance(templates, dict) and tid in templates and isinstance(templates[tid], dict):
+                if mark_reviewed:
+                    templates[tid]["reviewed"] = True
+                templates[tid]["indexed"] = True
+                templates[tid]["slideCount"] = len(slides_meta)
+                templates[tid]["updatedAt"] = now_iso
+                cat_obj["updatedAt"] = now_iso
+                safeio.atomic_write_json(catalog_path, cat_obj)
         except Exception:
             pass
 

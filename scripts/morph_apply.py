@@ -121,13 +121,23 @@ def _pic_to_sp(pic):
     etree.SubElement(nv_sp, qn("p:nvPr"))
 
     # a:spPr 子元素顺序：xfrm → 几何 → 填充 → ln → effectLst → effectDag → scene3d → sp3d → extLst
-    sp_pr_new = etree.SubElement(sp, qn("p:spPr"))
+    sp_pr_new = etree.Element(qn("p:spPr"))
+    sp.append(sp_pr_new)
     xfrm = sp_pr.find(qn("a:xfrm")) if sp_pr is not None else None
     if xfrm is not None:
         sp_pr_new.append(copy.deepcopy(xfrm))
-    prst = etree.SubElement(sp_pr_new, qn("a:prstGeom"))
-    prst.set("prst", "rect")
-    etree.SubElement(prst, qn("a:avLst"))
+    # 完整继承原 <p:pic> 的裁剪遮罩几何（ellipse / roundRect / custGeom），避免异形图变尖角矩形
+    orig_geom = None
+    if sp_pr is not None:
+        orig_geom = sp_pr.find(qn("a:custGeom"))
+        if orig_geom is None:
+            orig_geom = sp_pr.find(qn("a:prstGeom"))
+    if orig_geom is not None:
+        sp_pr_new.append(copy.deepcopy(orig_geom))
+    else:
+        prst = etree.SubElement(sp_pr_new, qn("a:prstGeom"))
+        prst.set("prst", "rect")
+        etree.SubElement(prst, qn("a:avLst"))
 
     fill = etree.Element(qn("a:blipFill"))
     for key, value in blip_fill.attrib.items():
@@ -287,7 +297,7 @@ def _rename_and_convert(deck, plan):
 
 
 def _apply_com(deck, plan):
-    import win32com.client as win32
+    import com_utils
 
     track_names = {track["name"] for track in plan["tracks"]}
     morph_slides = [int(x) for x in plan["slides"]]
@@ -295,7 +305,7 @@ def _apply_com(deck, plan):
     added = set()
     warnings = []
 
-    app = win32.DispatchEx("PowerPoint.Application")
+    app, had_open = com_utils.acquire_powerpoint()
     pres = None
     try:
         pres = app.Presentations.Open(os.path.abspath(deck), WithWindow=False, ReadOnly=False)
@@ -379,7 +389,7 @@ def _apply_com(deck, plan):
         pres.Save()
         pres.Close()
         pres = None
-        app.Quit()
+        com_utils.safe_quit_powerpoint(app, had_open)
         app = None
     except Exception:
         try:
@@ -390,7 +400,7 @@ def _apply_com(deck, plan):
             print(f"[warn] 关闭 PowerPoint 演示文稿失败：{cleanup_exc}（原错误继续抛出）")
         try:
             if app is not None:
-                app.Quit()
+                com_utils.safe_quit_powerpoint(app, had_open)
         except Exception as cleanup_exc:
             print(f"[warn] 退出 PowerPoint 失败：{cleanup_exc}（原错误继续抛出）")
         raise
@@ -489,13 +499,20 @@ def _sync_spec(plan, spec_path):
                          if e.get("shape", e.get("name")) == name), None)
             kept = [e for e in kept if e.get("shape", e.get("name")) != name]
             effect_id = int(item["effectId"])
+            # 若 motion_spec --morph-plan 已生成该链起点 morph-entry 并经 _shift_component_gaps
+            # 与组件成员同步前移，保留其已同步的 delayMs，避免破坏 component_chain_start_sync。
+            eff_delay = (
+                int(prev["delayMs"])
+                if (prev and prev.get("role") == "morph-entry" and prev.get("delayMs") is not None)
+                else int(item["delayMs"])
+            )
             entry = {
                 "shape": name,
                 "effect": EFFECT_NAMES.get(effect_id, f"Effect{effect_id}"),
                 "effectId": effect_id,
                 "durationMs": int(item["durationMs"]),
-                "delayMs": int(item["delayMs"]),
-                "triggerDelayMs": int(item["delayMs"]),
+                "delayMs": eff_delay,
+                "triggerDelayMs": eff_delay,
                 "direction": item.get("direction"),
                 "role": "morph-entry",
                 "reason": "链起点补入场，避免以终态直接出现",
@@ -515,6 +532,17 @@ def _sync_spec(plan, spec_path):
                     for key in ("tier", "bar"):
                         if key in prev:
                             entry[key] = prev[key]
+                elif "class" not in entry and str(data.get("animMode") or "").lower() != "morph-only":
+                    # 仅在常规动效模式下为缺失 prev 的补入场推断默认 class
+                    low_name = name.lstrip("!").lower()
+                    if low_name.startswith("t_title"):
+                        entry["class"] = "title"
+                    elif low_name.startswith(("k_", "rule")):
+                        entry["class"] = "header"
+                    elif low_name.startswith(("p_page", "rail")):
+                        entry["class"] = "furniture"
+                    else:
+                        entry["class"] = "container"
             kept.append(entry)
 
         slide["effects"] = kept

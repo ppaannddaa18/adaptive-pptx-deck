@@ -168,32 +168,64 @@ def _cjk_typeface(node):
     return ""
 
 
-def _read_theme(pptx):
+def _read_theme(pptx, prs=None):
     colors = {}
     fonts = {}
-    with zipfile.ZipFile(pptx) as zf:
-        names = [n for n in zf.namelist() if n.startswith("ppt/theme/theme") and n.endswith(".xml")]
-        if not names:
-            return colors, fonts
-        root = etree.fromstring(zf.read(sorted(names)[0]))
-        scheme = root.find(".//a:clrScheme", NS)
-        if scheme is not None:
-            for child in scheme:
-                tag = etree.QName(child).localname
-                value = _scheme_color(child)
-                if value:
-                    colors[tag] = value
-        font_scheme = root.find(".//a:fontScheme", NS)
-        if font_scheme is not None:
-            minor = font_scheme.find("a:minorFont", NS)
-            major = font_scheme.find("a:majorFont", NS)
-            for key, node in (("minor", minor), ("major", major)):
-                if node is None:
-                    continue
-                fonts[key] = {
-                    "latin": _typeface(node, "latin"),
-                    "cjk": _cjk_typeface(node),
-                }
+    root = None
+    # 优先通过 slideMaster 的 RT.THEME 关系定位主母版实际引用的 theme XML，避免多主题模板误取字母序首个文件
+    if prs is not None:
+        try:
+            from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+            for master in getattr(prs, "slide_masters", ()) or ():
+                for rel in master.part.rels.values():
+                    if rel.reltype == RT.THEME:
+                        root = etree.fromstring(rel.target_part.blob)
+                        break
+                if root is not None:
+                    break
+        except Exception:
+            root = None
+    if root is None:
+        with zipfile.ZipFile(pptx) as zf:
+            target_name = None
+            rels_name = "ppt/slideMasters/_rels/slideMaster1.xml.rels"
+            if rels_name in zf.namelist():
+                try:
+                    rels_root = etree.fromstring(zf.read(rels_name))
+                    for rel in rels_root:
+                        rtype = rel.get("Type") or ""
+                        if rtype.endswith("/theme"):
+                            tgt = (rel.get("Target") or "").replace("\\", "/")
+                            norm = os.path.normpath(os.path.join("ppt/slideMasters", tgt)).replace("\\", "/").lstrip("/")
+                            if norm in zf.namelist():
+                                target_name = norm
+                                break
+                except Exception:
+                    target_name = None
+            if target_name is None:
+                names = [n for n in zf.namelist() if n.startswith("ppt/theme/theme") and n.endswith(".xml")]
+                if not names:
+                    return colors, fonts
+                target_name = sorted(names)[0]
+            root = etree.fromstring(zf.read(target_name))
+    scheme = root.find(".//a:clrScheme", NS)
+    if scheme is not None:
+        for child in scheme:
+            tag = etree.QName(child).localname
+            value = _scheme_color(child)
+            if value:
+                colors[tag] = value
+    font_scheme = root.find(".//a:fontScheme", NS)
+    if font_scheme is not None:
+        minor = font_scheme.find("a:minorFont", NS)
+        major = font_scheme.find("a:majorFont", NS)
+        for key, node in (("minor", minor), ("major", major)):
+            if node is None:
+                continue
+            fonts[key] = {
+                "latin": _typeface(node, "latin"),
+                "cjk": _cjk_typeface(node),
+            }
     return colors, fonts
 
 
@@ -212,8 +244,9 @@ def _master_bg(pptx, scheme=None):
     return None
 
 
-def _slide_size(pptx):
-    prs = Presentation(pptx)
+def _slide_size(pptx, prs=None):
+    if prs is None:
+        prs = Presentation(pptx)
     return prs.slide_width / 12700.0, prs.slide_height / 12700.0
 
 
@@ -270,9 +303,10 @@ def _color_dist(c1, c2):
     ) ** 0.5
 
 
-def _sample_slides(pptx, scheme=None, limit=8):
+def _sample_slides(pptx, scheme=None, limit=8, prs=None):
     """抽样前几页及其版式/母版的真实背景色、矢量图形填充色、文字色与字体。"""
-    prs = Presentation(pptx)
+    if prs is None:
+        prs = Presentation(pptx)
     bgs, fills, texts, latin, ea = Counter(), Counter(), Counter(), Counter(), Counter()
     area_full = max(1, prs.slide_width * prs.slide_height)
     seen_layouts = set()
@@ -636,9 +670,10 @@ def _pick_distinct_accents(bg, visual_accents, fills, texts, scheme):
 
 
 def derive(pptx, *, thumbs=None):
-    W, H = _slide_size(pptx)
-    scheme, fonts = _read_theme(pptx)
-    bgs, fills, texts, latin, ea = _sample_slides(pptx, scheme)
+    prs = Presentation(pptx)
+    W, H = _slide_size(pptx, prs=prs)
+    scheme, fonts = _read_theme(pptx, prs=prs)
+    bgs, fills, texts, latin, ea = _sample_slides(pptx, scheme, prs=prs)
     vis = sample_rendered_palette(thumbs) if thumbs else {"bg": None, "bgCoverage": 0.0, "accents": []}
 
     palette_source = "xml"

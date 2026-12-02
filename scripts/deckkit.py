@@ -103,14 +103,28 @@ def text_units(text, size):
     return units * size
 
 
+def _para_plain_text(item):
+    if isinstance(item, Para):
+        if item.text:
+            return item.text
+        if item.runs:
+            return "".join(str(r.get("text", "")) for r in item.runs)
+        return ""
+    return str(item)
+
+
 def estimate_height(paras, size, box_w, line_spacing=1.2, space_after=4):
     total = 0.0
     for item in paras:
-        text = item.text if isinstance(item, Para) else str(item)
+        text = _para_plain_text(item)
+        indent = 11.0 if (isinstance(item, Para) and item.bullet) else 0.0
+        eff_w = max(1.0, box_w - indent)
+        eff_ls = (item.line_spacing if (isinstance(item, Para) and item.line_spacing) else line_spacing)
+        eff_sa = (item.space_after if (isinstance(item, Para) and item.space_after is not None) else space_after)
         parts = (text or " ").split("\n")
-        lines = sum(max(1, math.ceil(text_units(part, size) / max(1.0, box_w))) for part in parts)
+        lines = sum(max(1, math.ceil(text_units(part, size) / eff_w)) for part in parts)
         # PowerPoint 的中文行高约是字号的 1.35–1.45 倍，这里留 15% 余量避免溢出
-        total += lines * size * line_spacing * 1.15 + space_after
+        total += lines * size * eff_ls * 1.15 + eff_sa
     return total
 
 
@@ -127,7 +141,7 @@ def fit_size(paras, box_w, box_h, size, min_size=6.0, line_spacing=1.2, space_af
 def _overflowing_token(paras, size, box_w):
     """找一个无法断行、且比框还宽的纯西文 token（URL、编号等）。"""
     for item in paras:
-        text = item.text if isinstance(item, Para) else str(item)
+        text = _para_plain_text(item)
         for token in str(text).replace("\n", " ").split(" "):
             if not token:
                 continue
@@ -203,7 +217,8 @@ def add_text(
     """在 box 内写入一段或多段文字。fit=True 时按框自动回退字号。"""
     x, y, w, h = box
     para_list = _as_paras(paras)
-    base_size = float(size if size is not None else theme["type_scale"]["body"])
+    orig_size = float(size if size is not None else theme["type_scale"]["body"])
+    base_size = orig_size
     base_color = color or theme["colors"]["text"]
     fonts = theme["fonts"]
     if font == "head":
@@ -216,11 +231,16 @@ def add_text(
         latin = fonts["latin"]
         cjk = fonts["cjk"]
 
+    ml, mt, mr, mb = (float(v) for v in margin)
+    inner_w = max(1.0, w - ml - mr)
+    inner_h = max(1.0, h - mt - mb)
+    min_sz = float(theme["type_scale"].get("min", 6.0))
     if fit:
-        base_size = fit_size(para_list, w, h, base_size, theme["type_scale"].get("min", 6.0),
+        base_size = fit_size(para_list, inner_w, inner_h, base_size, min_sz,
                              line_spacing, space_after)
+    shrink_ratio = (base_size / orig_size) if (fit and orig_size > 0 and base_size < orig_size) else 1.0
 
-    token = _overflowing_token(para_list, base_size, w)
+    token = _overflowing_token(para_list, base_size, inner_w)
     if token:
         print(f"[warn] {name or 'text'} 含超长西文 token，可能横向溢出：{token[:28]}")
 
@@ -231,11 +251,11 @@ def add_text(
     tf.word_wrap = True
     tf.auto_size = MSO_AUTO_SIZE.NONE
     tf.margin_left, tf.margin_top, tf.margin_right, tf.margin_bottom = [pt(v) for v in margin]
-    tf.vertical_anchor = ANCHOR[anchor]
+    tf.vertical_anchor = ANCHOR.get(str(anchor or "top").strip().lower(), ANCHOR["top"])
 
     for i, para in enumerate(para_list):
         p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-        p.alignment = ALIGN[para.align or align]
+        p.alignment = ALIGN.get(str(para.align or align or "left").strip().lower(), ALIGN["left"])
         p.line_spacing = para.line_spacing or line_spacing
         p.space_before = Pt(0)
         p.space_after = Pt(para.space_after if para.space_after is not None else space_after)
@@ -261,11 +281,16 @@ def add_text(
         for seg in runs:
             run = p.add_run()
             run.text = seg.get("text", "")
+            seg_raw_sz = seg.get("size")
+            if seg_raw_sz is not None:
+                eff_sz = max(min_sz, round(float(seg_raw_sz) * shrink_ratio, 1))
+            else:
+                eff_sz = base_size
             set_run_font(
                 run,
                 latin=seg.get("latin") or latin,
                 cjk=seg.get("cjk") or cjk,
-                size=float(seg.get("size") or base_size),
+                size=eff_sz,
                 color=seg.get("color") or base_color,
                 bold=bool(bold if seg.get("bold") is None else seg["bold"]),
                 italic=bool(seg.get("italic", False)),

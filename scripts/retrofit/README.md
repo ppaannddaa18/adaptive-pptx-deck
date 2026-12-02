@@ -17,7 +17,7 @@
 默认成品请直接用下面的「Morph 优先入口」。这一段保留用于排错和动画-only 的旧链路：
 
 ```powershell
-$SK = "$HOME\.gemini\config\plugins\zcode-migrated\skills\adaptive-pptx-deck"
+$SK = "$HOME\.gemini\config\plugins\adaptive-pptx-deck\skills\adaptive-pptx-deck"
 $OUT = "<工作区绝对路径>\out"   # 无活跃工作区时用 $HOME\.gemini\antigravity\scratch\<project>\out
 
 python "$SK\scripts\retrofit\inventory.py" --deck "$OUT\old.pptx" `
@@ -220,4 +220,4 @@ null/False，strict 下记失败。纯颜色/纯缩放的 Morph 由 COM 几何�
   属于封面例外，不会因家具堆积被判 FAIL；正文页把非家具形状设为静态时，仍受 35% 上限约束。
 - 版式推断是启发式，复杂稿请给 `--archetypes`；
 - `probe_motion.py` 需要 Windows + PowerPoint，且抓帧期间窗口必须在最前；
-- `photo_hunt.py` 只接 Wikimedia Commons，许可与署名需人工确认一次；`picks` 不参与工具链。
+- `photo_hunt.py` 支持多源配图 Provider（`wikimedia` / `local` / `unsplash` / `pexels` / `ai_image` / `auto`）与 Step 0 `--manifest` 复用，并输出 `credits.json`；许可与署名仍需人工确认一次，`picks` 不参与自动建页工具链。

@@ -1,6 +1,6 @@
 ---
 name: adaptive-pptx-deck
-description: 制作、重做或改造 PowerPoint 演示文稿时使用。只要用户提到 PPT、PPTX、幻灯片、演示文稿、汇报材料、deck、slides，或要求换模板、换主题、换配色、改页数、加动画、放图表、配照片、统一排版、批量改版，都应使用本技能。它把建页、素材、动效、校验拆成可复用的引擎与主题包，支持从零生成、套用现有模板、任意页数，以及「整页一次性播放、无点击」的入场动效，并带有可自动执行的严格校验。
+description: 制作、重做或改造 PowerPoint 演示文稿（PPT/PPTX/幻灯片/汇报材料/deck/slides），或要求换模板、换主题配色、改页数、加动画、放图表配图及统一排版时使用。
 ---
 
 # 自适应 PPTX 生产线
@@ -12,7 +12,7 @@ description: 制作、重做或改造 PowerPoint 演示文稿时使用。只要�
 ## 第一次用：先跑通，再动内容
 
 ```powershell
-$SK = "$HOME\.gemini\config\plugins\zcode-migrated\skills\adaptive-pptx-deck"
+$SK = "$HOME\.gemini\config\plugins\adaptive-pptx-deck\skills\adaptive-pptx-deck"
 $OUT = "<工作区绝对路径>\out"   # 无活跃工作区时用 $HOME\.gemini\antigravity\scratch\<project>\out
 
 python "$SK\scripts\guide.py" doctor                 # 检查依赖、PowerPoint、字体与 4 套主题/母版
@@ -44,7 +44,7 @@ python "$SK\scripts\guide.py" next --out "$OUT"
 - 中文字体建议装 `Noto Sans SC`；主题里可换成机器上已有的字体。图表会自动回退到可用字体。
 
 ```powershell
-$SK = "$HOME\.gemini\config\plugins\zcode-migrated\skills\adaptive-pptx-deck"   # 技能目录，只读
+$SK = "$HOME\.gemini\config\plugins\adaptive-pptx-deck\skills\adaptive-pptx-deck"   # 技能目录，只读
 $OUT = "<工作区绝对路径>\out"   # 产物目录，必须是绝对路径；无活跃工作区时用 $HOME\.gemini\antigravity\scratch\<project>\out
 ```
 
@@ -385,11 +385,11 @@ Copy-Item "$SK\assets\morph.sample.json" "$OUT\build\morph.json"
 ```powershell
 # 严格校验：目标集合 / 触发方式 / 时长 / 多样性 / 悬空引用 / 可打开
 python "$SK\scripts\inspect_deck.py" --deck "$OUT\deck_morph_anim.pptx" `
-    --spec "$OUT\build\morph_first\anim_spec.json" --json "$OUT\build\morph_first\audit.json"
+    --spec "$OUT\build\morph_first\anim_spec.json" --json "$OUT\build\morph_first\inspect.json"
 
 # 专项验收：p159 / EntryEffect=3954 / 时长 / 连续性 / 链起点入场
 python "$SK\scripts\morph_audit.py" --plan "$OUT\build\morph_first\morph.json" `
-    --inspect "$OUT\build\morph_first\audit.json" --json "$OUT\build\morph_first\morph_audit.json"
+    --inspect "$OUT\build\morph_first\inspect.json" --json "$OUT\build\morph_first\morph_audit.json"
 
 # 渲染；有旧版时做像素回归
 python "$SK\scripts\render_qa.py" --deck "$OUT\deck_morph_anim.pptx" --out "$OUT\qa" `
@@ -410,7 +410,7 @@ COM 检查登记为 `INCOMPLETE`（`incomplete > 0`、`deliverable=false`、`ski
 `references/qa-checklist.md` 过判断项。
 
 交付前还要看构建降级：`inspect_deck.py` 的 `no_placeholder_shapes` 必须通过（deck 里
-没有 `a_bg_ph` / `a_bg_ph_t` / `c_fig_ph` / `c_fig_ph_t`）；有 `build/deck_shapes.json` 时
+没有 `a_bg_ph` / `a_bg_ph_t` / `c_fig*_ph` / `c_svg_ph` / `c_tbl_ph`）；有 `build/deck_shapes.json` 时
 `build_warnings` 必须通过（`warnings=[]` 且 `degraded=false`；旧清单缺 `warnings` 字段
 记 `INCOMPLETE`，不能当 PASS）。带占位或降级的稿 `deliverable=false`，`--no-com` 也不能放行。
 
@@ -434,7 +434,7 @@ COM 检查登记为 `INCOMPLETE`（`incomplete > 0`、`deliverable=false`、`ski
 动效本身要靠放映验证，静态渲染不算：
 
 ```powershell
-python "$SK\scripts\retrofit\probe_motion.py" --deck "$OUT\deck.pptx" --out "$OUT\probe" `
+python "$SK\scripts\retrofit\probe_motion.py" --deck "$OUT\deck_morph_anim.pptx" --out "$OUT\probe" `
     --slides all --static "$OUT\qa" `
     --spec "$OUT\build\morph_first\anim_spec.json" --strict-motion
 ```
@@ -612,9 +612,9 @@ python "$SK\scripts\morph_first.py" --deck "$OUT\sample.pptx" `
 
 # 5) 复验（morph_first 已自动跑过；交付前自己再跑一次。实际文件名以入口打印为准）
 python "$SK\scripts\inspect_deck.py" --deck "$OUT\sample_morph_anim.pptx" `
-    --spec "$OUT\build\morph_first\anim_spec.json" --json "$OUT\build\morph_first\audit.json"
+    --spec "$OUT\build\morph_first\anim_spec.json" --json "$OUT\build\morph_first\inspect.json"
 python "$SK\scripts\morph_audit.py" --plan "$OUT\build\morph_first\morph.json" `
-    --inspect "$OUT\build\morph_first\audit.json" --json "$OUT\build\morph_first\morph_audit.json"
+    --inspect "$OUT\build\morph_first\inspect.json" --json "$OUT\build\morph_first\morph_audit.json"
 python "$SK\scripts\render_qa.py" --deck "$OUT\sample_morph_anim.pptx" --out "$OUT\qa"
 
 # 只做 Morph / 旧顺序兼容

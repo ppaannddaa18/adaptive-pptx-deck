@@ -65,11 +65,14 @@ def lint_svg(
         return {"ok": False, "errors": ["SVG 内容为空"], "warnings": [], "stats": stats}
 
     expanded = svg_to_dml.expand_theme_tokens(svg_text, theme) if theme else svg_text
-    if theme:
-        leftover_b = UNRESOLVED_BRACE_RE.findall(expanded)
-        leftover_v = UNRESOLVED_VAR_RE.findall(expanded)
-        if leftover_b or leftover_v:
-            errors.append(f"存在未解析的主题令牌：{sorted(set(leftover_b + leftover_v))[:6]}")
+    leftover_b = UNRESOLVED_BRACE_RE.findall(expanded)
+    leftover_v = UNRESOLVED_VAR_RE.findall(expanded)
+    if leftover_b or leftover_v:
+        msg = f"存在未解析的主题令牌：{sorted(set(leftover_b + leftover_v))[:6]}"
+        if theme:
+            errors.append(msg)
+        else:
+            warnings.append(msg + "（未传 --theme，无法校验令牌是否合法）")
 
     try:
         root = ET.fromstring(expanded)
@@ -89,9 +92,20 @@ def lint_svg(
     vb_area = max(1.0, vw * vh)
     seen_roles: set[str] = set()
     large_image_area = 0.0
+    total_image_area = 0.0
+
+    def _check_bbox(tag_label: str, x_min: float, y_min: float, x_max: float, y_max: float,
+                    role_name: str, *, check_rail: bool = True) -> None:
+        if x_max <= vx or y_max <= vy or x_min >= vx + vw or y_min >= vy + vh:
+            errors.append(f"<{tag_label}> 完全落在画布之外：({x_min:.1f},{y_min:.1f},{x_max - x_min:.1f},{y_max - y_min:.1f})")
+            return
+        if check_rail:
+            area_r = ((x_max - x_min) * (y_max - y_min)) / vb_area
+            if area_r < 0.85 and x_min < vx + 8.0 and not role_name.startswith("a_"):
+                warnings.append(f"前景 <{tag_label}> 左边缘 x={x_min:.1f} 侵入左侧 Morph 进度轨净空（建议 >= 10）")
 
     def _walk(node: ET.Element, mat: tuple[float, ...], inherited_fs: float, *, in_defs: bool = False) -> None:
-        nonlocal large_image_area
+        nonlocal large_image_area, total_image_area
         tag = svg_to_dml.strip_ns(node.tag)
         if tag in FORBIDDEN_TAGS or tag.startswith("fe"):
             errors.append(f"禁止使用的 SVG 标签：<{tag}>（见 references/svg-contract.md）")
@@ -110,6 +124,10 @@ def lint_svg(
 
         cur_mat = svg_to_dml.mat_mul(mat, svg_to_dml.parse_transform(node.get("transform")))
         style = svg_to_dml.parse_style(node.get("style"))
+        disp = (style.get("display") or node.get("display") or "").strip().lower()
+        vis = (style.get("visibility") or node.get("visibility") or "").strip().lower()
+        if disp == "none" or vis == "hidden":
+            return
         raw_fs = style.get("font-size") or node.get("font-size")
         cur_fs = svg_to_dml.parse_length(raw_fs, inherited_fs) if raw_fs is not None else inherited_fs
 
@@ -121,6 +139,14 @@ def lint_svg(
                 errors.append(f"重复的 data-role：{explicit_role!r}（全页形状名必须唯一）")
             else:
                 seen_roles.add(explicit_role)
+        else:
+            eid = (node.get("id") or "").strip()
+            if eid and svg_to_dml.VALID_ROLE_NAME_RE.fullmatch(eid):
+                if eid in seen_roles:
+                    errors.append(f"重复的角色 id：{eid!r}（全页形状名必须唯一）")
+                else:
+                    seen_roles.add(eid)
+                explicit_role = eid
 
         if tag in ("svg", "g"):
             for ch in node:
@@ -136,8 +162,7 @@ def lint_svg(
             try:
                 subs = svg_to_dml.parse_svg_path(d)
                 _, (bx, by, bw, bh) = svg_to_dml._transform_subpaths(subs, cur_mat)
-                if bx + bw <= vx or by + bh <= vy or bx >= vx + vw or by >= vy + vh:
-                    errors.append(f"<path> 完全落在画布之外：({bx:.1f},{by:.1f},{bw:.1f},{bh:.1f})")
+                _check_bbox("path", bx, by, bx + bw, by + bh, explicit_role, check_rail=False)
             except ValueError as exc:
                 errors.append(f"<path> d 属性语法错误：{exc}")
 
@@ -157,13 +182,44 @@ def lint_svg(
             ]
             xs = [pt[0] for pt in corners]
             ys = [pt[1] for pt in corners]
-            x_min, x_max = min(xs), max(xs)
-            y_min, y_max = min(ys), max(ys)
-            if x_max <= vx or y_max <= vy or x_min >= vx + vw or y_min >= vy + vh:
-                errors.append(f"<rect> 完全落在画布之外：({x_min:.1f},{y_min:.1f},{x_max - x_min:.1f},{y_max - y_min:.1f})")
-            area_r = ((x_max - x_min) * (y_max - y_min)) / vb_area
-            if area_r < 0.85 and x_min < vx + 8.0 and not explicit_role.startswith("a_"):
-                warnings.append(f"前景 <rect> 左边缘 x={x_min:.1f} 侵入左侧 Morph 进度轨净空（建议 >= 10）")
+            _check_bbox("rect", min(xs), min(ys), max(xs), max(ys), explicit_role, check_rail=True)
+
+        elif tag in ("circle", "ellipse"):
+            cx0 = svg_to_dml.parse_length(node.get("cx"), 0.0)
+            cy0 = svg_to_dml.parse_length(node.get("cy"), 0.0)
+            if tag == "circle":
+                rx0 = ry0 = svg_to_dml.parse_length(node.get("r"), 0.0)
+            else:
+                rx0 = svg_to_dml.parse_length(node.get("rx"), 0.0)
+                ry0 = svg_to_dml.parse_length(node.get("ry"), 0.0)
+            if rx0 <= 0 or ry0 <= 0:
+                warnings.append(f"<{tag}> 半径非正：rx={rx0}, ry={ry0}")
+                return
+            corners = [
+                svg_to_dml.apply_mat(cur_mat, cx0 - rx0, cy0 - ry0),
+                svg_to_dml.apply_mat(cur_mat, cx0 + rx0, cy0 - ry0),
+                svg_to_dml.apply_mat(cur_mat, cx0 + rx0, cy0 + ry0),
+                svg_to_dml.apply_mat(cur_mat, cx0 - rx0, cy0 + ry0),
+            ]
+            xs = [pt[0] for pt in corners]
+            ys = [pt[1] for pt in corners]
+            _check_bbox(tag, min(xs), min(ys), max(xs), max(ys), explicit_role, check_rail=True)
+
+        elif tag == "line":
+            p1 = svg_to_dml.apply_mat(cur_mat, svg_to_dml.parse_length(node.get("x1"), 0.0),
+                                      svg_to_dml.parse_length(node.get("y1"), 0.0))
+            p2 = svg_to_dml.apply_mat(cur_mat, svg_to_dml.parse_length(node.get("x2"), 0.0),
+                                      svg_to_dml.parse_length(node.get("y2"), 0.0))
+            _check_bbox("line", min(p1[0], p2[0]), min(p1[1], p2[1]),
+                        max(p1[0], p2[0]), max(p1[1], p2[1]), explicit_role, check_rail=False)
+
+        elif tag in ("polygon", "polyline"):
+            nums = [float(v) for v in re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", node.get("points") or "")]
+            if len(nums) >= 4:
+                pts = [svg_to_dml.apply_mat(cur_mat, nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
+                xs = [pt[0] for pt in pts]
+                ys = [pt[1] for pt in pts]
+                _check_bbox(tag, min(xs), min(ys), max(xs), max(ys), explicit_role, check_rail=True)
 
         elif tag == "text":
             stats["texts"] += 1
@@ -172,6 +228,23 @@ def lint_svg(
                 errors.append(f"<text> 字号过小（{eff_fs:.1f}pt < 6pt）")
             elif eff_fs < 8.0:
                 warnings.append(f"<text> 字号偏小（{eff_fs:.1f}pt < 8pt）")
+            # 递归校验嵌套 <tspan> 中的非法标签与极小字号
+            for desc in node.iter():
+                if desc is node:
+                    continue
+                dtag = svg_to_dml.strip_ns(desc.tag)
+                if dtag in FORBIDDEN_TAGS or dtag.startswith("fe"):
+                    errors.append(f"<text> 内禁止使用标签：<{dtag}>")
+                    continue
+                if dtag == "tspan":
+                    dstyle = svg_to_dml.parse_style(desc.get("style"))
+                    dfs_raw = dstyle.get("font-size") or desc.get("font-size")
+                    if dfs_raw is not None:
+                        dfs = svg_to_dml.parse_length(dfs_raw, cur_fs) * scale_f
+                        if dfs < 6.0:
+                            errors.append(f"<tspan> 字号过小（{dfs:.1f}pt < 6pt）")
+                        elif dfs < 8.0:
+                            warnings.append(f"<tspan> 字号偏小（{dfs:.1f}pt < 8pt）")
             tx0 = svg_to_dml.parse_length(node.get("x"), 0.0)
             ty0 = svg_to_dml.parse_length(node.get("y"), 0.0)
             px, py = svg_to_dml.apply_mat(cur_mat, tx0, ty0)
@@ -195,7 +268,9 @@ def lint_svg(
                     errors.append(f"<image> 本地图片文件不存在：{full}")
             iw = svg_to_dml.parse_length(node.get("width"), 0.0) * scale_f
             ih = svg_to_dml.parse_length(node.get("height"), 0.0) * scale_f
-            large_image_area = max(large_image_area, (iw * ih) / vb_area)
+            img_ratio = max(0.0, (iw * ih) / vb_area)
+            large_image_area = max(large_image_area, img_ratio)
+            total_image_area += min(1.0, img_ratio)
 
         elif tag == "use":
             href = (node.get(f"{{{svg_to_dml.XLINK_NS}}}href") or node.get("href") or "").strip()
@@ -207,8 +282,8 @@ def lint_svg(
 
     _walk(root, svg_to_dml.IDENTITY, 12.0)
 
-    if large_image_area >= 0.85 and stats["texts"] == 0:
-        errors.append("疑似整页位图伪装（大图面积占比 >= 85% 且无任何 <text> 节点），违反原生可编辑红线")
+    if max(large_image_area, total_image_area) >= 0.85 and stats["texts"] == 0:
+        errors.append("疑似整页位图伪装（位图面积占比 >= 85% 且无任何 <text> 节点），违反原生可编辑红线")
     if stats["elements"] == 0:
         errors.append("SVG 不包含任何可见图形元素")
 

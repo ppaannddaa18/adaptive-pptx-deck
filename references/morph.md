@@ -335,7 +335,7 @@ spec 顶层必须显式 `animMode="morph-only"`，静态比例才允许扣除 `r
 默认直接用 5.5 的 `morph_first.py`。手工拆开时，顺序必须是 C-lite：
 
 ```powershell
-$SK = "$HOME\.gemini\config\plugins\zcode-migrated\skills\adaptive-pptx-deck"
+$SK = "$HOME\.gemini\config\plugins\adaptive-pptx-deck\skills\adaptive-pptx-deck"
 $OUT = "<工作区绝对路径>\out"   # 无活跃工作区时用 $HOME\.gemini\antigravity\scratch\<project>\out
 
 python "$SK\scripts\morph_plan.py" --deck "$OUT\named.pptx" --out "$OUT\build\morph.json"
@@ -378,7 +378,7 @@ COM 的 `EntryEffect=3954` 只证明“设置正确”，不证明“视觉上�
 全稿验收用真实放映抓帧：
 
 ```powershell
-python "$SK\scripts\retrofit\probe_motion.py" --deck "$OUT\deck.pptx" --out "$OUT\probe" `
+python "$SK\scripts\retrofit\probe_motion.py" --deck "$OUT\deck_morph_anim.pptx" --out "$OUT\probe" `
     --slides all --static "$OUT\qa" `
     --spec "$OUT\build\morph_first\anim_spec.json" --strict-motion
 ```
@@ -452,7 +452,7 @@ PrintWindow 可能读到未完成的 GPU 缓冲，看到整页纯白/雪花先�
   `mc:Fallback` 里放 `p:fade`。
 - 图片换壳：复制 `p:pic/p:spPr/a:xfrm`；把 `p:blipFill` 的子元素放进 `a:blipFill`
   （`a:blip r:embed`、`a:stretch/a:fillRect` 原样保留）；照片自带的 `a:ln` 与
-  `a:effectLst`（阴影/发光）也要搬；补 `a:prstGeom prst="rect"`（没有 `a:ln` 时补
+  `a:effectLst`（阴影/发光）也要搬；保留原图 `a:custGeom` / `a:prstGeom` 裁切遮罩，缺失时补 `a:prstGeom prst="rect"`（没有 `a:ln` 时补
   `a:ln/a:noFill`）；加空的 `p:txBody`；保持 `p:cNvPr` 的 id/name/descr 不变，原位替换。
   只搬几何和填充会丢效果，而且面积小，0.1% 的默认回归阈值未必能发现。
 - `morph_plan.NAME_MAP` 先精确匹配，再用正则接受 inventory 后缀：`p_page\d+` → `p_page`、

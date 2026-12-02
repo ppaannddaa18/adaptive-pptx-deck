@@ -24,6 +24,7 @@ import copy
 import json
 import os
 import sys
+import tempfile
 from typing import Any
 
 from pptx import Presentation
@@ -238,8 +239,11 @@ def _iter_shapes_flat(shapes):
 
 
 def _replace_shape_text_preserve(shape, new_text: str, cjk_font: str | None = None) -> None:
-    """原地替换文本框文字，完整保留首段 pPr/rPr 样式与东亚字体。"""
-    if not shape.has_text_frame:
+    """原地替换文本框或表格单元格文字，完整保留首段 pPr/rPr 样式与东亚字体。"""
+    if hasattr(shape, "has_text_frame"):
+        if not shape.has_text_frame:
+            return
+    elif not hasattr(shape, "text_frame"):
         return
     tf = shape.text_frame
     tx_body = tf._txBody
@@ -317,7 +321,8 @@ def _apply_inplace_ops(
                             if cjk_font:
                                 _set_rpr_ea_ordered(r._r.get_or_add_rPr(), cjk_font)
                             para_hit = True
-                    if not para_hit and match_str in p.text:
+                    # 无论前面单 run 是否已命中，只要整段文本中仍存在跨 run 的剩余匹配，均需兜底替换
+                    if match_str in p.text:
                         replaced = p.text.replace(match_str, new_txt)
                         _replace_paragraph_text_preserve(p, replaced, cjk_font=cjk_font)
                         para_hit = True
@@ -345,12 +350,15 @@ def _apply_inplace_ops(
                 if 0 <= r_idx < len(tbl.rows) and 0 <= c_idx < len(tbl.columns):
                     cell = tbl.cell(r_idx, c_idx)
                     if cell.text_frame.paragraphs:
-                        # 删除多余的旧段落，避免多段单元格替换后残留旧文本
-                        tx_body = cell.text_frame._txBody
-                        p_nodes = list(tx_body.findall(qn("a:p")))
-                        for extra_p in p_nodes[1:]:
-                            tx_body.remove(extra_p)
-                        _replace_paragraph_text_preserve(cell.text_frame.paragraphs[0], val)
+                        if "\n" in val:
+                            _replace_shape_text_preserve(cell, val)
+                        else:
+                            # 删除多余的旧段落，避免多段单元格替换后残留旧文本
+                            tx_body = cell.text_frame._txBody
+                            p_nodes = list(tx_body.findall(qn("a:p")))
+                            for extra_p in p_nodes[1:]:
+                                tx_body.remove(extra_p)
+                            _replace_paragraph_text_preserve(cell.text_frame.paragraphs[0], val)
                     else:
                         cell.text = val
                     stats["table"] += 1
@@ -367,6 +375,14 @@ def _apply_inplace_ops(
             img_path = os.path.join(base_dir, img_path)
         if not os.path.isfile(img_path):
             raise FileNotFoundError(f"replace_image 找不到图片：{img_path}")
+        img_ratio = None
+        try:
+            from PIL import Image as _PILImage
+            with _PILImage.open(img_path) as _im:
+                if _im.width > 0 and _im.height > 0:
+                    img_ratio = _im.width / float(_im.height)
+        except Exception:
+            img_ratio = None
         for sh in by_name.get(s_name, []):
             el = sh._element
             blip = el.find(".//" + qn("a:blip"))
@@ -374,9 +390,37 @@ def _apply_inplace_ops(
                 continue
             _, new_rid = slide.part.get_or_add_image_part(img_path)
             blip.set(qn("r:embed"), new_rid)
-            for bf in el.iter(qn("a:blipFill")):
+            # 按新图宽高比与原框宽高比计算等比 cover 裁切，避免删掉 srcRect 造成画面拉伸变形
+            crop_l = crop_t = crop_r = crop_b = 0
+            try:
+                if img_ratio and sh.width and sh.height and sh.height > 0:
+                    box_ratio = float(sh.width) / float(sh.height)
+                    if img_ratio > box_ratio * 1.005:
+                        keep = box_ratio / img_ratio
+                        trim = int(round(((1.0 - keep) * 0.5) * 100000))
+                        crop_l = crop_r = max(0, min(45000, trim))
+                    elif box_ratio > img_ratio * 1.005:
+                        keep = img_ratio / box_ratio
+                        trim = int(round(((1.0 - keep) * 0.5) * 100000))
+                        crop_t = crop_b = max(0, min(45000, trim))
+            except Exception:
+                crop_l = crop_t = crop_r = crop_b = 0
+            for bf in list(el.iter(qn("p:blipFill"))) + list(el.iter(qn("a:blipFill"))):
                 sr = bf.find(qn("a:srcRect"))
-                if sr is not None:
+                if crop_l or crop_t or crop_r or crop_b:
+                    if sr is None:
+                        sr = bf.makeelement(qn("a:srcRect"))
+                        blip_node = bf.find(qn("a:blip"))
+                        if blip_node is not None:
+                            blip_node.addnext(sr)
+                        else:
+                            bf.insert(0, sr)
+                    for attr, val_c in (("l", crop_l), ("t", crop_t), ("r", crop_r), ("b", crop_b)):
+                        if val_c > 0:
+                            sr.set(attr, str(val_c))
+                        elif attr in sr.attrib:
+                            del sr.attrib[attr]
+                elif sr is not None:
                     for attr in ("l", "t", "r", "b"):
                         if attr in sr.attrib:
                             del sr.attrib[attr]
@@ -417,7 +461,14 @@ def _replace_slide_with_page_spec(
     scale = min(W / float(ref[0]), H / float(ref[1]))
     margin = round(float(theme.get("geometry", {}).get("margin_pt", 48)) * scale, 1)
 
-    kind = str(page_spec.get("archetype") or "bullets")
+    if (
+        str(page_spec.get("source") or "").strip().lower() == "svg"
+        or page_spec.get("svg")
+        or page_spec.get("svg_file")
+    ):
+        kind = "svg"
+    else:
+        kind = str(page_spec.get("archetype") or "bullets")
     fn = archetypes.REGISTRY.get(kind)
     if fn is None:
         raise ValueError(f"未知版式 {kind!r}；可用：{', '.join(sorted(archetypes.REGISTRY))}")
@@ -553,14 +604,17 @@ def patch_deck(
             if pno < 1 or pno > total_slides or pno > len(brief_pages):
                 raise ValueError(f"页码越界：p{pno}（deck={total_slides}, brief={len(brief_pages)}）")
             _replace_slide_with_page_spec(
-                prs, pno, brief_pages[pno - 1], brief, theme, base_dir, build_dir, len(brief_pages)
+                prs, pno, brief_pages[pno - 1], brief, theme, base_dir, build_dir, total_slides
             )
             patched_pages.append(pno)
     else:
         raise ValueError("请提供 --ops <patch_ops.json> 或 --brief <brief.json> 指定修改操作")
 
     # 暂存读回 + safeio 原子提交（红线 1）
-    stage = out_abs + ".stage.pptx"
+    out_dir = os.path.dirname(out_abs)
+    os.makedirs(out_dir, exist_ok=True)
+    fd, stage = tempfile.mkstemp(prefix=os.path.basename(out_abs) + ".", suffix=".stage.pptx", dir=out_dir)
+    os.close(fd)
     deck_bytes = None
     try:
         prs.save(stage)

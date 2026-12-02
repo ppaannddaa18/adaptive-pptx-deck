@@ -61,20 +61,44 @@ def _validate_series(spec, n_categories):
     return result
 
 
+_CJK_FALLBACK_FONTS = (
+    "Microsoft YaHei",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "SimHei",
+    "PingFang SC",
+    "SimSun",
+    "WenQuanYi Micro Hei",
+)
+
+
 def _font_family(theme):
-    names = [theme["fonts"].get("latin"), theme["fonts"].get("cjk")]
+    fonts_cfg = theme.get("fonts") or {}
+    names = [fonts_cfg.get("latin"), fonts_cfg.get("cjk")]
     found = []
     cjk_ok = False
     for name in names:
-        if not name:
+        if not name or name in found:
             continue
         try:
             font_manager.findfont(font_manager.FontProperties(family=name), fallback_to_default=False)
             found.append(name)
-            if name == theme["fonts"].get("cjk"):
+            if name == fonts_cfg.get("cjk"):
                 cjk_ok = True
         except Exception:
             continue
+    if not cjk_ok:
+        for fb in _CJK_FALLBACK_FONTS:
+            if fb in found:
+                cjk_ok = True
+                break
+            try:
+                font_manager.findfont(font_manager.FontProperties(family=fb), fallback_to_default=False)
+                found.append(fb)
+                cjk_ok = True
+                break
+            except Exception:
+                continue
     return (found or ["DejaVu Sans"]), cjk_ok
 
 
@@ -239,11 +263,16 @@ def render(spec, theme, out_path, width_pt, height_pt, dpi=200):
         if band:
             if not isinstance(band, dict) or "lo" not in band or "hi" not in band:
                 raise ValueError("图表 spec.band 必须为包含 lo 与 hi 的对象")
+            raw_lo, raw_hi = band["lo"], band["hi"]
+            if isinstance(raw_lo, bool) or isinstance(raw_hi, bool):
+                raise ValueError(f"图表 spec.band lo/hi 不能为布尔值：{band!r}")
             try:
-                b_lo = float(band["lo"])
-                b_hi = float(band["hi"])
+                b_lo = float(raw_lo)
+                b_hi = float(raw_hi)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"图表 spec.band lo/hi 非数值：{band!r}") from exc
+            if not (math.isfinite(b_lo) and math.isfinite(b_hi)):
+                raise ValueError(f"图表 spec.band lo/hi 必须为有限数值：{band!r}")
             if is_hbar:
                 ax.axvspan(b_lo, b_hi, color="#" + c["accent"].lstrip("#"),
                            alpha=0.08, linewidth=0)
@@ -318,7 +347,16 @@ def render(spec, theme, out_path, width_pt, height_pt, dpi=200):
         for label in list(ax.get_xticklabels()) + list(ax.get_yticklabels()):
             label.set_color("#" + c["muted"].lstrip("#"))
 
-        fig.savefig(out_path, transparent=True, dpi=dpi)
+        tmp_out = f"{out_path}.{os.getpid()}.tmp.png"
+        try:
+            fig.savefig(tmp_out, transparent=True, dpi=dpi)
+            os.replace(tmp_out, out_path)
+        finally:
+            if os.path.exists(tmp_out):
+                try:
+                    os.remove(tmp_out)
+                except OSError:
+                    pass
     finally:
         plt.close(fig)
     return out_path

@@ -69,7 +69,7 @@ PLACEHOLDER_SHAPES = frozenset({
     "c_svg_ph", "c_svg_ph_t",
     "c_tbl_ph", "c_tbl_ph_t",
 })
-_PLACEHOLDER_RE = re.compile(r"^(?:a_bg|c_(?:fig|svg|tbl)\d*)_ph(?:_t)?$")
+_PLACEHOLDER_RE = re.compile(r"^(?:a_bg|c_(?:fig|svg|tbl)\d*)_ph\d*(?:_t)?$")
 
 
 def summarize(checks):
@@ -194,10 +194,10 @@ def _xml_checks(slide):
 
 def _com_effects(deck):
     import os
-    import win32com.client as win32
+    import com_utils
 
     deck = os.path.abspath(deck)
-    app = win32.DispatchEx("PowerPoint.Application")
+    app, had_open = com_utils.acquire_powerpoint()
     pres = None
     out = []
     try:
@@ -222,7 +222,7 @@ def _com_effects(deck):
             except Exception:
                 pass
         try:
-            app.Quit()
+            com_utils.safe_quit_powerpoint(app, had_open)
         except Exception:
             pass
     return out
@@ -672,13 +672,24 @@ def _choreo_shared_checks(prs, spec, add, add_status, tolerance_ms=20):
     add("rise_small_travel", not problems, "; ".join(problems[:6]) or "clean")
 
 
-def _choreo_class_checks(pages, spec, add, add_status, tolerance_ms=20):
+def _choreo_class_checks(pages, spec, add, add_status, tolerance_ms=20,
+                         *, morph_only=False, declared_morph_only=False):
     """依赖 class 字段的语义检查（v2/v1 族规则 + title_signature）。
 
     旧 spec 没有 class 字段时这些检查没有证据：登记 INCOMPLETE，不能写成 PASS
-    （REPAIR_CONTRACT.md §4.1 规则 1）。
+    （REPAIR_CONTRACT.md §4.1 规则 1）；在已获显式 animMode=morph-only 授权的
+    ``--morph-only`` 模式下，全篇仅含平滑轨道与链起点补入场，类语义与标题签名
+    检查按 EXEMPT 豁免，避免合法的 --no-anim 产物永远 deliverable=False。
     """
     if not any(e.get("class") for page in pages for e in page.get("effects", [])):
+        if morph_only and declared_morph_only:
+            add_status("choreo_checks_skipped", EXEMPT,
+                       "morph-only 模式无常规页内入场，类语义检查豁免",
+                       exempt_reason="spec.animMode=morph-only")
+            add_status("title_signature", EXEMPT,
+                       "morph-only 模式无标题入场签名，标题签名检查豁免",
+                       exempt_reason="spec.animMode=morph-only")
+            return
         add_status("choreo_checks_skipped", INCOMPLETE,
                    "spec 没有 class 字段（旧版 spec）：类语义检查未执行；"
                    "unit_sync 与 XML 级检查照跑")
@@ -744,9 +755,13 @@ def _choreo_class_checks(pages, spec, add, add_status, tolerance_ms=20):
             "; ".join(conflict) or (f"{list(signatures)[0]}" if signatures else "no titles"))
 
 
-def _choreo_checks(prs, spec, add, add_status, tolerance_ms=20):
+def _choreo_checks(prs, spec, add, add_status, tolerance_ms=20,
+                   *, morph_only=False, declared_morph_only=False):
     """组件语义编排的额外验收：类语义（可能缺证据）+ 不依赖 class 的检查。"""
-    _choreo_class_checks(spec.get("slides", []), spec, add, add_status, tolerance_ms)
+    _choreo_class_checks(
+        spec.get("slides", []), spec, add, add_status, tolerance_ms,
+        morph_only=morph_only, declared_morph_only=declared_morph_only,
+    )
     _choreo_shared_checks(prs, spec, add, add_status, tolerance_ms)
 
 
@@ -1041,7 +1056,10 @@ def inspect(deck, spec_path=None, use_com=True, tolerance_ms=20, morph_only=Fals
 
     if spec:
         try:
-            _choreo_checks(prs, spec, add, add_status, tolerance_ms)
+            _choreo_checks(
+                prs, spec, add, add_status, tolerance_ms,
+                morph_only=morph_only, declared_morph_only=declared_morph_only,
+            )
         except (KeyError, ValueError, TypeError) as exc:
             add("choreo_checks", False, f"spec 字段畸形：{exc!r}")
         deck_names = {page_no: {sh.name for sh in slide.shapes}

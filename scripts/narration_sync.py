@@ -24,6 +24,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -177,7 +178,7 @@ def _synth_gemini_tts(text: str, wav_path: str, voice: str = "Kore") -> int | No
         return None
     endpoint = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash-preview-tts:generateContent?key={urllib.parse.quote(key)}"
+        "gemini-2.5-flash-preview-tts:generateContent"
     )
     payload = json.dumps({
         "contents": [{"parts": [{"text": text}]}],
@@ -188,7 +189,11 @@ def _synth_gemini_tts(text: str, wav_path: str, voice: str = "Kore") -> int | No
             },
         },
     }).encode("utf-8")
-    req = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+    )
     with urllib.request.urlopen(req, timeout=60) as resp:
         data = json.load(resp)
     parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
@@ -197,11 +202,20 @@ def _synth_gemini_tts(text: str, wav_path: str, voice: str = "Kore") -> int | No
         b64 = inline.get("data")
         if b64:
             pcm = base64.b64decode(b64)
-            with wave.open(wav_path, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(24000)
-                wf.writeframes(pcm)
+            tmp_wav = f"{wav_path}.{os.getpid()}.tmp.wav"
+            try:
+                with wave.open(tmp_wav, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(24000)
+                    wf.writeframes(pcm)
+                os.replace(tmp_wav, wav_path)
+            finally:
+                if os.path.exists(tmp_wav):
+                    try:
+                        os.remove(tmp_wav)
+                    except OSError:
+                        pass
             return int(round((len(pcm) / float(24000 * 2)) * 1000))
     return None
 
@@ -250,7 +264,13 @@ def _embed_slide_audio_ooxml(slide, audio_path: str, slide_no: int) -> int:
         audio_blob = fh.read()
 
     pkg = slide.part.package
-    partname = PackURI(f"/ppt/media/narration_p{slide_no:02d}.{ext}")
+    existing_uris = {str(p.partname) for p in pkg.iter_parts()}
+    cand_uri = f"/ppt/media/narration_p{slide_no:02d}.{ext}"
+    seq_n = 2
+    while cand_uri in existing_uris:
+        cand_uri = f"/ppt/media/narration_p{slide_no:02d}_{seq_n}.{ext}"
+        seq_n += 1
+    partname = PackURI(cand_uri)
     media_part = Part(partname, ctype, pkg, audio_blob)
     r_audio = slide.part.relate_to(media_part, _REL_AUDIO)
     r_media = slide.part.relate_to(media_part, _REL_MEDIA)
@@ -297,6 +317,12 @@ def _embed_slide_audio_ooxml(slide, audio_path: str, slide_no: int) -> int:
         root_ctn.set("nodeType", "tmRoot")
     else:
         root_ctn = root_par.find(qn("p:cTn"))
+        if root_ctn is None:
+            root_ctn = etree.SubElement(root_par, qn("p:cTn"))
+            root_ctn.set("id", "1")
+            root_ctn.set("dur", "indefinite")
+            root_ctn.set("restart", "never")
+            root_ctn.set("nodeType", "tmRoot")
     child_tn = root_ctn.find(qn("p:childTnLst"))
     if child_tn is None:
         child_tn = etree.SubElement(root_ctn, qn("p:childTnLst"))
@@ -367,7 +393,10 @@ def _apply_auto_advance_transitions(
             trans.set("advClick", "0")
             trans.set("advTm", str(int(dur_ms)))
 
-    stage = dst_pptx + ".stage.pptx"
+    dst_dir = os.path.dirname(os.path.abspath(dst_pptx))
+    os.makedirs(dst_dir, exist_ok=True)
+    fd, stage = tempfile.mkstemp(prefix=os.path.basename(dst_pptx) + ".", suffix=".stage.pptx", dir=dst_dir)
+    os.close(fd)
     blob = None
     try:
         prs.save(stage)

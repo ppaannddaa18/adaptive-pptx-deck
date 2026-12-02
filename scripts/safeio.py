@@ -294,12 +294,15 @@ def _make_backup(target: str, suffix: str) -> str:
     """
     backup = target + suffix
     index = 0
+    target_digest: str | None = None
     while True:
         candidate = backup if index == 0 else f"{backup}.{index}"
         if not os.path.exists(candidate):
             _copy_verified(target, candidate)
             return candidate
-        if _digest_file(candidate) == _digest_file(target):
+        if target_digest is None:
+            target_digest = _digest_file(target)
+        if _digest_file(candidate) == target_digest:
             return candidate
         index += 1
         if index > 999:

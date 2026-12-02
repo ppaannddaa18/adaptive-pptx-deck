@@ -151,23 +151,40 @@ def _grab(hwnd, geometry):
     win, client = geometry
     ox, oy, cw, ch = client
     win_w, win_h = win[2], win[3]
-    hdc = win32gui.GetWindowDC(hwnd)
-    src = win32ui.CreateDCFromHandle(hdc)
-    mem = src.CreateCompatibleDC()
-    bmp = win32ui.CreateBitmap()
-    bmp.CreateCompatibleBitmap(src, win_w, win_h)
-    mem.SelectObject(bmp)
+    hdc = src = mem = bmp = None
     try:
+        hdc = win32gui.GetWindowDC(hwnd)
+        src = win32ui.CreateDCFromHandle(hdc)
+        mem = src.CreateCompatibleDC()
+        bmp = win32ui.CreateBitmap()
+        bmp.CreateCompatibleBitmap(src, win_w, win_h)
+        mem.SelectObject(bmp)
         if not ctypes.windll.user32.PrintWindow(hwnd, mem.GetSafeHdc(), 2):
             raise RuntimeError("PrintWindow 失败，抓不到放映窗口")
         bits = bmp.GetBitmapBits(True)
         full = Image.frombuffer("RGB", (win_w, win_h), bits, "raw", "BGRX", 0, 1)
         return full.crop((ox, oy, ox + cw, oy + ch))
     finally:
-        win32gui.DeleteObject(bmp.GetHandle())
-        mem.DeleteDC()
-        src.DeleteDC()
-        win32gui.ReleaseDC(hwnd, hdc)
+        if bmp is not None:
+            try:
+                win32gui.DeleteObject(bmp.GetHandle())
+            except Exception:
+                pass
+        if mem is not None:
+            try:
+                mem.DeleteDC()
+            except Exception:
+                pass
+        if src is not None:
+            try:
+                src.DeleteDC()
+            except Exception:
+                pass
+        if hdc:
+            try:
+                win32gui.ReleaseDC(hwnd, hdc)
+            except Exception:
+                pass
 
 
 def _is_blank(image):
@@ -261,11 +278,17 @@ def main(argv: list[str] | None = None) -> int:
     out = os.path.abspath(args.out)
     deck = os.path.abspath(args.deck)
     app = None
+    had_open = False
     pres = None
     show = None
     status = 0
     try:
-        import win32com.client as win32
+        import sys as _sys
+        _here = os.path.dirname(os.path.abspath(__file__))
+        if _here not in _sys.path:
+            _sys.path.insert(0, _here)
+        import com_utils
+        import win32com.client as _win32_check  # noqa: F401
     except ImportError as exc:
         print(f"[fail] 需要 pywin32（win32com）才能抓帧：{exc!r}")
         return 1
@@ -274,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
         _enable_dpi_awareness()
         os.makedirs(out, exist_ok=True)
 
-        app = win32.DispatchEx("PowerPoint.Application")
+        app, had_open = com_utils.acquire_powerpoint()
         app.Visible = True
         pres = app.Presentations.Open(deck, WithWindow=True, ReadOnly=True)
         if args.slide >= pres.Slides.Count:
@@ -357,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
                 cleanup_errors.append(f"关闭演示文稿失败：{exc!r}")
         if app is not None:
             try:
-                app.Quit()
+                com_utils.safe_quit_powerpoint(app, had_open)
             except Exception as exc:
                 cleanup_errors.append(f"退出 PowerPoint 失败：{exc!r}")
         for message in cleanup_errors:

@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -191,8 +192,9 @@ class Ctx:
                         "fonts": self.theme["fonts"]}, sort_keys=True,
                        ensure_ascii=False).encode("utf-8")
         ).hexdigest()[:8]
+        safe_key = re.sub(r"[^A-Za-z0-9_-]+", "_", str(key)).strip("_")[:40] or "chart"
         out = os.path.join(self.build_dir, "charts",
-                           f"{key}_{int(round(width_pt))}x{int(round(height_pt))}_{digest}.png")
+                           f"{safe_key}_{int(round(width_pt))}x{int(round(height_pt))}_{digest}.png")
         if not os.path.exists(out):
             try:
                 eff_scale = self.scale if self.scale > 0.1 else 1.0

@@ -55,7 +55,11 @@ def should_use_native(spec: dict[str, Any], brief: dict[str, Any] | None = None)
         return True, "default"
     kind = str(spec.get("type", "line")).strip().lower()
     if kind in PIE_LIKE_TYPES or kind in ("area", "hbar_stacked"):
-        # 仅原生图表引擎支持的扩展类型
+        # 仅原生图表引擎支持的扩展类型；若用户同时传了 band 或显式 png，打印明确提示而非静默忽略
+        if spec.get("band"):
+            print(f"[warn] 原生专属图表类型 {kind!r} 不支持参考区间带 band，已忽略 band 参数")
+        if str(spec.get("render") or "").strip().lower() == "png":
+            print(f"[warn] 图表类型 {kind!r} 仅支持原生渲染，已忽略 render='png'")
         return True, "native_only_type"
 
     explicit = spec.get("render")
@@ -217,10 +221,10 @@ def _excel_num_format(value_format: str | None, unit: str, values: list[Any]) ->
             base = (int_part if dec == 0 else f"{int_part}.{'0' * dec}") + "%"
             pre_q = f'"{pre.replace(chr(34), chr(34)*2)}"' if pre else ""
             suf_q = f'"{suf.replace(chr(34), chr(34)*2)}"' if suf else ""
-            pos = f"{pre_q}{base}{suf_q}{unit_suffix}"
+            tail = suf_q + unit_suffix
             if plus:
-                return f"+{pos};-{pos};0%"
-            return pos
+                return f"{pre_q}+{base}{tail};{pre_q}-{base}{tail};{pre_q}{base}{tail}"
+            return f"{pre_q}{base}{tail}"
         m_num = re.fullmatch(r"([^{}]*)\{:([+])?(,)?(?:\.(\d+))?([fgd])\}([^{}]*)", fmt)
         if m_num:
             pre, plus, comma, dec_s, spec_ch, suf = m_num.groups()
@@ -235,10 +239,10 @@ def _excel_num_format(value_format: str | None, unit: str, values: list[Any]) ->
                 dec = int(dec_s) if dec_s is not None else 0
                 int_part = "#,##0" if comma else "0"
                 base = int_part if dec == 0 else f"{int_part}.{'0' * dec}"
-            pos = f"{pre_q}{base}{tail}"
             if plus:
-                return f"+{pos};-{pos};{pre_q}0{tail}"
-            return pos
+                zero_base = "0" if base == "General" else base
+                return f"{pre_q}+{base}{tail};{pre_q}-{base}{tail};{pre_q}{zero_base}{tail}"
+            return f"{pre_q}{base}{tail}"
 
     nums = [float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))]
     all_int = bool(nums) and all(abs(v - round(v)) < 1e-6 for v in nums)
@@ -516,10 +520,17 @@ def add_native_chart(
             _set_line_sppr(mg_el, hair_hex, width_pt=0.65, alpha=0.65)
         _set_txpr(val_ax._element, latin, cjk, tick_sz, muted_hex)
 
-        if spec.get("x_label"):
-            _style_axis_title(cat_ax, spec["x_label"], latin, cjk, tick_sz, muted_hex)
-        if spec.get("y_label"):
-            _style_axis_title(val_ax, spec["y_label"], latin, cjk, tick_sz, muted_hex)
+        # 横向条形图（hbar / hbar_stacked）的分类轴是纵轴 (Y)、数值轴是横轴 (X)
+        if kind in ("hbar", "hbar_stacked"):
+            if spec.get("y_label"):
+                _style_axis_title(cat_ax, spec["y_label"], latin, cjk, tick_sz, muted_hex)
+            if spec.get("x_label"):
+                _style_axis_title(val_ax, spec["x_label"], latin, cjk, tick_sz, muted_hex)
+        else:
+            if spec.get("x_label"):
+                _style_axis_title(cat_ax, spec["x_label"], latin, cjk, tick_sz, muted_hex)
+            if spec.get("y_label"):
+                _style_axis_title(val_ax, spec["y_label"], latin, cjk, tick_sz, muted_hex)
 
     # 数据标签
     if show_labels:
@@ -591,8 +602,8 @@ def add_native_chart(
     chart.has_legend = has_legend
     if has_legend:
         chart.legend.position = XL_LEGEND_POSITION.RIGHT if kind in PIE_LIKE_TYPES else XL_LEGEND_POSITION.TOP
-        chart.legend.include_in_layout = False
-        # 显式强制 <c:overlay val="0"/>，确保图例为绘图区留出独立空间而不与顶网格线重叠
+        # include_in_layout=True 对应 OOXML <c:overlay val="0"/>，为绘图区留出独立空间避免重叠
+        chart.legend.include_in_layout = True
         leg_el = chart.legend._element
         ov = leg_el.find(qn("c:overlay"))
         if ov is None:

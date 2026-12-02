@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import re
 import shutil
 import sys
 from collections import Counter
@@ -480,10 +481,19 @@ def _replace_image_in_shape(
         # 明确替换成规范占位形状，触发 inspect_deck 的 no_placeholder_shapes 拦截，避免残留旧人物照
         box = template_index._shape_box_pt(shape)
         _remove_shape(shape)
+        used_names = {sh.name for sh in slide.shapes if sh.name}
+        ph_name = "c_fig_ph"
+        ph_txt = "c_fig_ph_t"
+        if ph_name in used_names:
+            k = 2
+            while f"c_fig{k}_ph" in used_names:
+                k += 1
+            ph_name = f"c_fig{k}_ph"
+            ph_txt = f"c_fig{k}_ph_t"
         deckkit.add_rect(slide, box, theme, fill=theme["colors"]["panel_hi"],
-                         line=theme["colors"]["warn"], width=1.2, name="c_fig_ph")
+                         line=theme["colors"]["warn"], width=1.2, name=ph_name)
         deckkit.add_text(slide, box, f"[图片缺失: {os.path.basename(src)}]", theme,
-                         name="c_fig_ph_t", size=11, color=theme["colors"]["warn"],
+                         name=ph_txt, size=11, color=theme["colors"]["warn"],
                          align="center", anchor="middle", fit=True)
         return False
 
@@ -505,7 +515,7 @@ def _replace_image_in_shape(
 
     _, new_rid = slide.part.get_or_add_image_part(prepared)
     blip.set(qn("r:embed"), new_rid)
-    for bf in el.iter(qn("a:blipFill")):
+    for bf in list(el.iter(qn("p:blipFill"))) + list(el.iter(qn("a:blipFill"))):
         sr = bf.find(qn("a:srcRect"))
         if sr is not None:
             for attr in ("l", "t", "r", "b"):
@@ -546,11 +556,23 @@ def _copy_bg_element_with_rels(src_part, src_bg_el, dst_slide) -> bytes | None:
                             rel.target_ref, rel.reltype, is_external=True
                         )
                     else:
-                        rid_map[old_rid] = dst_slide.part.relate_to(
-                            rel.target_part, rel.reltype
+                        same_pkg = (
+                            getattr(src_part, "package", None)
+                            is getattr(dst_slide.part, "package", None)
                         )
-                        if img_blob is None and "image" in (rel.reltype or ""):
-                            img_blob = getattr(rel.target_part, "blob", None)
+                        if not same_pkg and "image" in (rel.reltype or ""):
+                            import io as _io
+                            blob_data = getattr(rel.target_part, "blob", None)
+                            if blob_data:
+                                _, rid_map[old_rid] = dst_slide.part.get_or_add_image_part(_io.BytesIO(blob_data))
+                                if img_blob is None:
+                                    img_blob = blob_data
+                        elif same_pkg:
+                            rid_map[old_rid] = dst_slide.part.relate_to(
+                                rel.target_part, rel.reltype
+                            )
+                            if img_blob is None and "image" in (rel.reltype or ""):
+                                img_blob = getattr(rel.target_part, "blob", None)
                 except Exception:
                     continue
             if old_rid in rid_map:
@@ -599,9 +621,14 @@ def _pick_template_content_bg_source(prs: Presentation, idx_data: dict[str, Any]
 
 
 def _strip_slide_timing_and_transition(slide_el) -> None:
+    mc_ac = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
     for tag in (qn("p:timing"), qn("p:transition")):
         for node in list(slide_el.findall(tag)):
             slide_el.remove(node)
+    # 同步剥离包裹 <p:transition>/<p:timing> 的 <mc:AlternateContent>（如 Morph/PowerPoint 2013+ 切换）
+    for ac in list(slide_el.findall(mc_ac)):
+        if ac.find(".//" + qn("p:transition")) is not None or ac.find(".//" + qn("p:timing")) is not None:
+            slide_el.remove(ac)
 
 
 def _clone_slide_ooxml(prs: Presentation, src_slide):
@@ -701,12 +728,12 @@ def _remove_slide_by_index(prs: Presentation, idx0: int) -> None:
 
 def _prepare_com_cloned_deck(template_pptx: str, slide_numbers: list[int], work_path: str) -> str:
     """可选 ``--clone-engine com`` 兜底：用 PowerPoint COM 复制并重排所需模板页，清空动画。"""
-    import win32com.client as win32
+    import com_utils
 
     src = os.path.abspath(template_pptx)
     dst = os.path.abspath(work_path)
     shutil.copy2(src, dst)
-    app = win32.DispatchEx("PowerPoint.Application")
+    app, had_open = com_utils.acquire_powerpoint()
     pres = None
     try:
         pres = app.Presentations.Open(dst, WithWindow=False)
@@ -732,7 +759,7 @@ def _prepare_com_cloned_deck(template_pptx: str, slide_numbers: list[int], work_
             except Exception:
                 pass
         try:
-            app.Quit()
+            com_utils.safe_quit_powerpoint(app, had_open)
         except Exception:
             pass
     return dst
@@ -874,8 +901,12 @@ def _bind_cloned_slide(
             idx_n = int(role.split("_")[1]) if "_" in role and role.split("_")[1].isdigit() else 0
             if idx_n == 0 and num_txt:
                 _fill_text_shape(sh, num_txt, theme, is_title=True, min_pt=18.0)
-            elif page.get("archetype") in ("section", "agenda", "steps", "process"):
-                _fill_text_shape(sh, f"{idx_n + 1:02d}", theme, is_title=True, min_pt=14.0)
+            elif page.get("archetype") in ("section", "agenda", "steps", "process", "timeline", "bullets"):
+                item_cnt = len(paired_data) if paired_data else len(body_lines)
+                if item_cnt > 0 and idx_n >= item_cnt and page.get("archetype") != "section":
+                    _remove_shape(sh)
+                else:
+                    _fill_text_shape(sh, f"{idx_n + 1:02d}", theme, is_title=True, min_pt=14.0)
             else:
                 _remove_shape(sh)
         elif role.endswith("_head") and is_paired:
@@ -983,7 +1014,7 @@ def _name_cloned_slide_shapes(slide, page_no: int, brief_page: int, W_pt: float,
         n = counters[f"{role}_{comp}"]
         seq += 1
         orig_name = sh.name or ""
-        if orig_name in ("a_bg_ph", "a_bg_ph_t", "c_fig_ph", "c_fig_ph_t") and orig_name not in used:
+        if re.match(r"^(?:a_bg|c_(?:fig|svg|tbl)\d*)_ph\d*(?:_t)?$", orig_name) and orig_name not in used:
             name = orig_name
         elif comp == "page":
             name = "p_page" if page_no == 1 else f"p_page{brief_page}"
@@ -1067,7 +1098,7 @@ def _apply_brand_to_presentation_theme(prs: Presentation, brand_theme: dict[str,
         "accent3": str(c.get("accent3", c.get("accent2", "0EA5E9"))).lstrip("#").upper(),
         "accent4": str(c.get("warn", "D97706")).lstrip("#").upper(),
         "accent5": str(c.get("muted", "64748B")).lstrip("#").upper(),
-        "accent6": str(c.get("line", "CBD5E1")).lstrip("#").upper(),
+        "accent6": str(c.get("hair") or c.get("line") or "CBD5E1").lstrip("#").upper(),
     }
     head_latin = str(f.get("head_latin") or f.get("latin") or "Segoe UI")
     body_latin = str(f.get("latin") or "Segoe UI")
@@ -1176,6 +1207,13 @@ def _remap_cloned_slide_brand_colors(slide, src_theme: dict[str, Any], brand_the
                 best_pair = dst_hex
         return best_pair
 
+    brand_bg = str(bc.get("bg", "FFFFFF")).lstrip("#").upper()
+    brand_text = str(bc.get("text", "1E293B")).lstrip("#").upper()
+    brand_muted = str(bc.get("muted", brand_text)).lstrip("#").upper()
+    src_dark = deckkit.hex_luma(str(sc.get("bg", "FFFFFF"))) < 128.0
+    dst_dark = deckkit.hex_luma(brand_bg) < 128.0
+    polarity_flipped = (src_dark != dst_dark)
+
     for srgb in slide._element.iter(qn("a:srgbClr")):
         val = (srgb.get("val") or "").lstrip("#").upper()
         if len(val) != 6:
@@ -1186,6 +1224,16 @@ def _remap_cloned_slide_brand_colors(slide, src_theme: dict[str, Any], brand_the
             mapped = _remap_hex(val, text_anchors)
             if mapped:
                 srgb.set("val", mapped)
+            elif polarity_flipped:
+                # 浅模配深品牌或深模配浅品牌时，兜底处理 RGB 距离 >46 但同极性的中性灰文字
+                luma = deckkit.hex_luma(val)
+                r, g, b = int(val[0:2], 16), int(val[2:4], 16), int(val[4:6], 16)
+                is_neutral = (max(r, g, b) - min(r, g, b)) <= 36
+                if is_neutral:
+                    if dst_dark and luma < 120.0:
+                        srgb.set("val", brand_text if luma < 70.0 else brand_muted)
+                    elif (not dst_dark) and luma > 165.0:
+                        srgb.set("val", brand_text if luma > 210.0 else brand_muted)
         else:
             mapped = _remap_hex(val, fill_anchors)
             if mapped:
@@ -1326,10 +1374,10 @@ def build_hybrid(
     fallbacks: list[dict[str, Any]] = []
 
     for brief_page_no, page in numbered_pages:
-        kind = str(page.get("archetype") or "bullets")
+        src_mode = _route_page_source(page)
+        kind = "svg" if src_mode == "svg" else str(page.get("archetype") or "bullets")
         if kind not in archetypes.REGISTRY:
             raise SystemExit(f"未知版式 {kind!r}；可用：{', '.join(sorted(archetypes.REGISTRY))}")
-        src_mode = _route_page_source(page)
         chosen_meta = None
         if src_mode == "template":
             chosen_meta, reason = _pick_template_slide(page, idx_data, used_counts, last_sno)
@@ -1468,17 +1516,22 @@ def build_hybrid(
                     "action": "engine",
                 })
             else:
-                if page.get("footnote") and out_page == len(plan_items):
+                if page.get("footnote"):
+                    fn_txt = str(page["footnote"]).strip()
                     has_fn = any(
-                        sh.has_text_frame and str(page["footnote"])[:12] in sh.text_frame.text
+                        sh.has_text_frame and fn_txt[:12] in sh.text_frame.text
                         for sh in slide.shapes
                     )
-                    if not has_fn:
+                    if fn_txt and not has_fn:
+                        bg_hex = str((theme.get("colors") or {}).get("bg", "FFFFFF")).lstrip("#")
+                        fn_col = (theme.get("colors") or {}).get("dim") or (theme.get("colors") or {}).get("muted") or "666666"
+                        if abs(deckkit.hex_luma(fn_col) - deckkit.hex_luma(bg_hex)) < 45.0:
+                            fn_col = deckkit.contrast_fg(bg_hex, theme)
                         deckkit.add_text(
                             slide, (0.04 * W, 0.945 * H, 0.84 * W, 0.035 * H),
-                            str(page["footnote"]), theme,
+                            fn_txt, theme,
                             name="f_note", size=max(6.0, round(7.5 * canvas_scale, 1)),
-                            color=theme["colors"]["dim"], fit=False,
+                            color=fn_col, fit=False,
                         )
                 if page.get("notes"):
                     deckkit.set_slide_notes(slide, page["notes"])

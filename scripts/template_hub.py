@@ -442,11 +442,17 @@ def _render_contact_page(
         cov_pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(prepared_items)))
         try:
             fmap = {cov_pool.submit(_fetch_cover_image, cand, tfile): pos for pos, _, cand, tfile in prepared_items}
-            for fut, pos in fmap.items():
+            done, pending = concurrent.futures.wait(fmap.keys(), timeout=25)
+            for fut in done:
+                pos = fmap[fut]
                 try:
-                    fetched_covers[pos] = fut.result(timeout=25)
+                    fetched_covers[pos] = fut.result()
                 except Exception:
                     fetched_covers[pos] = Image.new("RGB", (tile_w, tile_h), (236, 240, 246))
+            for fut in pending:
+                pos = fmap[fut]
+                fut.cancel()
+                fetched_covers[pos] = Image.new("RGB", (tile_w, tile_h), (236, 240, 246))
         finally:
             cov_pool.shutdown(wait=False, cancel_futures=True)
     elif prepared_items:
@@ -652,7 +658,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         print(f" #{i:02d} | Q{c.score:4.1f} | {c.provider:<18} | {c.template_id:<36} | {c.title[:34]}")
     print(
         "\n下一步：查看上面的联系表预览图，确认后执行：\n"
-        f"  python template_hub.py fetch --from-search \"{candidates_path}\" --pick <编号或ID>"
+        f"  python \"{os.path.abspath(__file__)}\" fetch --from-search \"{candidates_path}\" --pick <编号或ID>"
     )
     return 0
 
@@ -748,7 +754,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         )
         with open(tmp_pptx, "rb") as fh_tmp:
             safeio.commit_files({dest_pptx: fh_tmp.read()}, backup_suffix=".pre-fetch")
-    except NonEditableTemplateError as exc:
+    except Exception as exc:  # noqa: BLE001
         if not existed_before and os.path.isdir(tdir):
             shutil.rmtree(tdir, ignore_errors=True)
             cat = _load_catalog(home)

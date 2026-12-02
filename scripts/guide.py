@@ -159,15 +159,16 @@ def cmd_doctor(args):
         _warn("跳过：pywin32 未安装")
     else:
         app = None
+        had_open = False
         try:
-            import win32com.client as win32
-            app = win32.DispatchEx("PowerPoint.Application")
+            import com_utils
+            app, had_open = com_utils.acquire_powerpoint()
         except Exception as exc:
             _fail(f"PowerPoint COM 打不开：{exc}")
             _warn("动画会被跳过；静态建页仍可用")
         else:
             try:
-                app.Quit()
+                com_utils.safe_quit_powerpoint(app, had_open)
             except Exception as exc:
                 # Quit 失败不能静默 pass：记录诊断并计入 doctor 失败（rc=1），
                 # 但不强制结束其他 PowerPoint 进程，避免误杀用户正在编辑的窗口。
@@ -175,7 +176,7 @@ def cmd_doctor(args):
                 _warn("请手动关闭该 PowerPoint 实例；本检查不会结束其他 PowerPoint 进程")
                 critical += 1
             else:
-                _ok("PowerPoint COM 可用")
+                _ok("PowerPoint COM 可用" + ("（检测到已有打开的演示文稿，已保留实例）" if had_open else ""))
                 com_ok = True
 
     print("4) 字体")
@@ -503,6 +504,19 @@ def _content_page(kind, index):
             "takeaway": "把实施步骤压缩到 3–5 步，每步一句话说明产出。",
             "footnote": f"{tag}：步骤页适合展示先后顺序与执行路径",
         }
+    if kind == "table":
+        return {
+            "archetype": "table", "kicker": "Table", "title": "关键指标与方案对照表",
+            "headers": ["维度", "当前基线", "目标方案", "预期收益"],
+            "rows": [
+                ["效率", "2.4 天", "0.5 天", "提速 4.8x"],
+                ["准确率", "91.2%", "98.5%", "+7.3pp"],
+                ["成本", "100 万", "68 万", "-32%"],
+            ],
+            "highlight_col": 3,
+            "takeaway": "原生表格支持在 PowerPoint 中逐格直接编辑，适合呈现多维明细数据。",
+            "footnote": f"{tag}：把示例行列替换为真实明细数据",
+        }
     return {
         "archetype": "bullets", "kicker": "Points", "title": "这一页要说明什么",
         "takeaway": "一句话结论放在最上面。",
@@ -516,7 +530,7 @@ def _content_page(kind, index):
 
 
 CONTENT_CYCLE = ("kpis", "bullets", "process", "compare", "timeline", "split",
-                 "bignumber", "grid", "matrix", "quote", "steps")
+                 "table", "bignumber", "grid", "matrix", "quote", "steps")
 
 
 def _section_slots(content):
@@ -543,10 +557,10 @@ def _make_brief(title, subtitle, pages, theme, template):
     content = max(1, pages - 2)  # 封面 + 收尾各占一页
     body = []
     section_no = 0
+    cycle_idx = 0
     numerals = "一二三四五六七八九十"
     section_slots = _section_slots(content)
     for i in range(content):
-        kind = CONTENT_CYCLE[i % len(CONTENT_CYCLE)]
         if i == 0:
             body.append({
                 "archetype": "agenda", "kicker": "Agenda", "title": "今天讲四件事",
@@ -560,6 +574,8 @@ def _make_brief(title, subtitle, pages, theme, template):
             page["title"] = f"第{numerals[min(section_no, len(numerals)) - 1]}部分"
             body.append(page)
             continue
+        kind = CONTENT_CYCLE[cycle_idx % len(CONTENT_CYCLE)]
+        cycle_idx += 1
         body.append(_content_page(kind, i + 2))
     brief = {
         "meta": {"title": title, "subject": subtitle, "author": ""},
@@ -600,9 +616,9 @@ def cmd_init(args):
               "请去掉 --theme，或不用 --template")
         return 1
 
-    title = args.title or _ask("标题", "示例：季度经营复盘", str)
-    subtitle = args.subtitle or _ask("副标题（可留空）", "副标题：一句话说明这份材料回答什么问题", str)
-    pages = args.pages or _ask("目标页数（3–40）", 8, int)
+    title = args.title if (args.title is not None and str(args.title).strip()) else _ask("标题", "示例：季度经营复盘", str)
+    subtitle = args.subtitle if args.subtitle is not None else _ask("副标题（可留空）", "副标题：一句话说明这份材料回答什么问题", str)
+    pages = args.pages if args.pages is not None else _ask("目标页数（3–40）", 8, int)
     pages = max(3, min(40, int(pages)))
 
     theme = args.theme or "swiss-modern"
@@ -796,6 +812,15 @@ def cmd_next(args):
         return 0
 
     static_only = bool(getattr(args, "static_only", False))
+    morph_work = os.path.join(outdir, "build", "morph_first")
+    morph_spec = os.path.join(morph_work, "anim_spec.json")
+    morph_inspect = os.path.join(morph_work, "inspect.json")
+    morph_deck_path = os.path.join(outdir, "deck_morph_anim.pptx")
+    base_deck_path = os.path.join(outdir, "deck.pptx")
+    using_morph_first = (
+        os.path.normcase(os.path.abspath(deck)) == os.path.normcase(os.path.abspath(morph_deck_path))
+        and (os.path.exists(morph_spec) or os.path.exists(morph_inspect))
+    )
     if static_only:
         audit_cmd = (
             f"python {_quote(_sibling('inspect_deck.py'))} "
@@ -805,7 +830,43 @@ def cmd_next(args):
             print("下一步（静态交付模式）：严格校验")
             print(f"  {audit_cmd}")
             return 0
+    elif using_morph_first:
+        # 成品由 morph_first.py 产出：使用 build/morph_first 下的 spec 与 inspect 报告，
+        # 绝不对已改名 !! 的 deck_morph_anim.pptx 推荐重跑原始 motion_spec/motion_apply。
+        spec = morph_spec
+        audit = morph_inspect
+        morph_cmd = (
+            f"python {_quote(_sibling('morph_first.py'))} "
+            f"--deck {_quote(base_deck_path if os.path.exists(base_deck_path) else deck)} "
+            f"--inventory {_quote(inventory)} --out {_quote(morph_deck_path)} "
+            f"--work {_quote(morph_work)}"
+        )
+        if os.path.exists(base_deck_path) and _mtime(base_deck_path) > _mtime(morph_deck_path):
+            print("下一步：原稿 deck.pptx 已更新，重新执行 Morph 优先编排与验收")
+            print(f"  {morph_cmd}")
+            return 0
+        audit_cmd = (
+            f"python {_quote(_sibling('inspect_deck.py'))} "
+            f"--deck {_quote(deck)} --spec {_quote(spec)} --json {_quote(audit)}"
+        )
+        if not os.path.exists(spec):
+            print("下一步：缺少 morph_first 动效规格，重新执行 Morph 优先编排")
+            print(f"  {morph_cmd}")
+            return 0
+        if not os.path.exists(audit) or _mtime(deck) > _mtime(audit):
+            print("下一步：严格校验（Morph 优先成品）")
+            print(f"  {audit_cmd}")
+            return 0
     else:
+        if not os.path.exists(spec) and not _has_animations(deck):
+            print("下一步（默认推荐 · Morph 优先动效与验收）：")
+            print(
+                f"  python {_quote(_sibling('morph_first.py'))} "
+                f"--deck {_quote(deck)} --inventory {_quote(inventory)} "
+                f"--out {_quote(morph_deck_path)} --work {_quote(morph_work)}"
+            )
+            return 0
+
         if not os.path.exists(spec) or _mtime(inventory) > _mtime(spec):
             print("下一步：生成动效规格")
             print(f"  python {_quote(_sibling('motion_spec.py'))} --inventory {_quote(inventory)} --out {_quote(spec)}")

@@ -59,7 +59,8 @@ def _cache_path(src, width_px, height_px, spec, theme, outdir):
     主题 scrim 造成的暗图）。源文件的可读性由 prepare 的 stat/open 负责。
     """
     stat = os.stat(src)
-    stamp = [int(stat.st_mtime), int(stat.st_size)]
+    mtime_ns = int(getattr(stat, "st_mtime_ns", int(stat.st_mtime) * 1_000_000_000))
+    stamp = [mtime_ns, int(stat.st_size)]
     theme_key = json.dumps(theme or {}, sort_keys=True, ensure_ascii=False, default=str)
     key = hashlib.md5(
         json.dumps([_CACHE_VERSION, os.path.abspath(src), width_px, height_px, stamp,
@@ -238,28 +239,22 @@ def prepare_native_bg(src, width_pt, height_pt, spec, theme, outdir, *,
     if skip_overlay:
         return prepare(src, width_pt, height_pt, photo_spec, theme, outdir, warn=warn)
 
-    base_path = prepare(src, width_pt, height_pt, photo_spec, theme, outdir, warn=warn)
-    if not base_path:
-        return None
-
     bg_hex = str(photo_spec.get("overlay_color") or theme["colors"]["bg"]).lstrip("#")
-    width_px = max(8, int(round(width_pt / 72.0 * DPI)))
-    height_px = max(8, int(round(height_pt / 72.0 * DPI)))
     cache_spec = {
         **photo_spec,
         "_native_overlay": {"mode": overlay_mode, "flip": bool(flip), "bg": bg_hex},
     }
-    out = _cache_path(src, width_px, height_px, cache_spec, theme, outdir)
-    if os.path.exists(out):
-        return out
-
-    with Image.open(base_path) as raw:
-        img = raw.convert("RGB")
-    img = _apply_baked_overlay(img, bg_hex, overlay_mode, flip=flip)
-    buffer = io.BytesIO()
-    img.save(buffer, "JPEG", quality=92, optimize=True)
-    safeio.commit_files({out: buffer.getvalue()}, backup_suffix=".pre-photo")
-    return out
+    return _prepare_impl(
+        src,
+        width_pt,
+        height_pt,
+        photo_spec,
+        theme,
+        outdir,
+        warn=warn,
+        cache_spec=cache_spec,
+        post_fn=lambda img: _apply_baked_overlay(img, bg_hex, overlay_mode, flip=flip),
+    )
 
 
 def prepare(src, width_pt, height_pt, spec, theme, outdir, *, warn=None):
@@ -276,6 +271,11 @@ def prepare(src, width_pt, height_pt, spec, theme, outdir, *, warn=None):
     内存不足、带 ``winerror`` 的 ``OSError`` 与未知异常一律上抛，由 CLI 转
     rc=1，绝不把写盘/读取失败伪装成「素材缺失」。
     """
+    return _prepare_impl(src, width_pt, height_pt, spec, theme, outdir, warn=warn)
+
+
+def _prepare_impl(src, width_pt, height_pt, spec, theme, outdir, *,
+                  warn=None, cache_spec=None, post_fn=None):
     if not src:
         return None
     try:
@@ -286,7 +286,7 @@ def prepare(src, width_pt, height_pt, spec, theme, outdir, *, warn=None):
     width_px = max(8, int(round(width_pt / 72.0 * DPI)))
     height_px = max(8, int(round(height_pt / 72.0 * DPI)))
     os.makedirs(outdir, exist_ok=True)
-    out = _cache_path(src, width_px, height_px, spec or {}, theme, outdir)
+    out = _cache_path(src, width_px, height_px, cache_spec if cache_spec is not None else (spec or {}), theme, outdir)
     if os.path.exists(out):
         return out
 
@@ -335,8 +335,9 @@ def prepare(src, width_pt, height_pt, spec, theme, outdir, *, warn=None):
     # mode/strength/color 参数继续取主题默认值（见 scrim()）。
     scrim_spec = photo_spec.get("scrim") if "scrim" in photo_spec else None
     img = scrim(img, scrim_spec, theme, warn=warn, material=src)
-    # 先在内存里完成 JPEG 编码，再交给提交层原子落盘：编码/写入失败都不会留下
-    # 半截缓存（失败后重跑会重新解码，而不是命中残缺文件）。
+    if post_fn is not None:
+        img = post_fn(img)
+    # 先在内存里完成单次 JPEG 编码，再交给提交层原子落盘：避免二次 JPEG 压缩劣化与半截缓存。
     buffer = io.BytesIO()
     img.save(buffer, "JPEG", quality=92, optimize=True)
     safeio.commit_files({out: buffer.getvalue()}, backup_suffix=".pre-photo")

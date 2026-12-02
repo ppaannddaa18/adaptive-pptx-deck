@@ -12,6 +12,7 @@ import html as html_lib
 import json
 import os
 import re
+import tempfile
 import time
 from typing import Any
 
@@ -131,11 +132,19 @@ class GoogleSlidesThemesProvider(TemplateProvider):
         blob, _ = http_get(SITEMAP_URL, timeout=25, tries=2)
         items = _parse_sitemap_xml(blob.decode("utf-8", errors="replace"))
         if items:
+            tmp_path = None
             try:
-                with open(cache_path, "w", encoding="utf-8") as fh:
+                os.makedirs(cache_dir, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(prefix=".gst_", suffix=".tmp", dir=cache_dir)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(items, fh, ensure_ascii=False)
+                os.replace(tmp_path, cache_path)
             except OSError:
-                pass
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
         return items
 
     def _fetch_detail(self, entry: dict[str, str], score: float) -> TemplateCandidate | None:
@@ -205,17 +214,28 @@ class GoogleSlidesThemesProvider(TemplateProvider):
 
         top_entries = scored[: max(limit + 2, 5)]
         out: list[TemplateCandidate] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(top_entries))) as pool:
+        if not top_entries:
+            return out
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(6, len(top_entries))))
+        try:
             futs = [pool.submit(self._fetch_detail, ent, sc) for sc, _, ent in top_entries]
+            done, pending = concurrent.futures.wait(futs, timeout=22)
             for fut in futs:
+                if fut not in done:
+                    fut.cancel()
+                    continue
                 try:
-                    cand = fut.result(timeout=22)
+                    cand = fut.result()
                     if cand is not None:
                         out.append(cand)
                         if len(out) >= limit:
                             break
                 except Exception:
                     continue
+            for fut in pending:
+                fut.cancel()
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         return out[:limit]
 
     def fetch(

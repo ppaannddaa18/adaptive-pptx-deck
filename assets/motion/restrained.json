@@ -7,7 +7,7 @@
     "k": { "effect": "Wipe", "id": 22, "duration": 450, "delay": 30, "direction": 2 },
     "t": { "effect": "RiseUp", "id": 34, "duration": 500, "delay": 40, "direction": null },
     "s": { "effect": "Fade", "id": 10, "duration": 380, "delay": 150, "direction": null },
-    "r": { "effect": "Float", "id": 30, "duration": 420, "delay": 160, "direction": null },
+    "r": { "effect": "Fade", "id": 10, "duration": 420, "delay": 160, "direction": null },
     "n": { "effect": "GrowAndTurn", "id": 31, "duration": 450, "delay": 220, "direction": null },
     "b": { "effect": "Fade", "id": 10, "duration": 360, "delay": 240, "direction": null },
     "c": { "effect": "Wipe", "id": 22, "duration": 600, "delay": 260, "direction": 1 },

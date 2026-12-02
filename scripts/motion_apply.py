@@ -168,29 +168,133 @@ def _fmt(value):
 
 # ---------------------------------------------------------------- RiseSmall
 
+class _SpanBlock:
+    """兼容 re.Match 接口的平衡 XML 块切片（供 _rise_blocks 与 _patch_rise_small 使用）。"""
+
+    __slots__ = ("_start", "_end", "_text")
+
+    def __init__(self, start: int, end: int, text: str):
+        self._start = start
+        self._end = end
+        self._text = text
+
+    def start(self) -> int:
+        return self._start
+
+    def end(self) -> int:
+        return self._end
+
+    def group(self, idx: int = 0) -> str:
+        if idx != 0:
+            raise IndexError(idx)
+        return self._text
+
+
 def _spid_names(xml):
+    """从 slide XML 解析全部 <p:cNvPr id="..." name="..."/>，不受属性顺序或 descr 等额外属性影响。"""
     import html
-    return {m.group(1): html.unescape(m.group(2))
-            for m in re.finditer(r'<p:cNvPr id="(\d+)" name="([^"]*)"', xml)}
+    from lxml import etree
+
+    if not xml:
+        return {}
+    raw = xml.encode("utf-8") if isinstance(xml, str) else xml
+    try:
+        root = etree.fromstring(raw)
+    except etree.XMLSyntaxError:
+        # 兼容单元测试传入的局部 XML 片段（缺少 xmlns:p 声明）
+        wrapped = (
+            b'<root xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            b'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+            b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            + raw
+            + b"</root>"
+        )
+        try:
+            root = etree.fromstring(wrapped)
+        except etree.XMLSyntaxError:
+            # 最终兜底：逐标签解析属性，依然不受属性顺序影响
+            out = {}
+            for m in re.finditer(r"<p:cNvPr\b([^>]*)/?>", xml if isinstance(xml, str) else xml.decode("utf-8", "replace")):
+                attrs = dict(re.findall(r'([\w:]+)="([^"]*)"', m.group(1)))
+                sid, nm = attrs.get("id"), attrs.get("name")
+                if sid and sid.isdigit() and nm is not None:
+                    out[sid] = html.unescape(nm)
+            return out
+    out = {}
+    for el in root.iter():
+        if isinstance(el.tag, str) and el.tag.rsplit("}", 1)[-1] == "cNvPr":
+            sid = el.get("id")
+            nm = el.get("name")
+            if sid and sid.isdigit() and nm is not None:
+                out[sid] = nm
+    return out
+
+
+_PAR_TAG_RE = re.compile(r"<(/?)p:par\b([^>]*)>")
 
 
 def _rise_blocks(xml):
-    return list(re.finditer(r'<p:cTn id="\d+" presetID="37"[^>]*>.*?</p:par>', xml, re.S))
+    """定位所有 presetID="37" 的 RiseUp 动画块，按 <p:par> 嵌套深度平衡匹配，避免被内层 </p:par> 提前截断。"""
+    blocks = []
+    for m in re.finditer(r'<p:cTn\b[^>]*\bpresetID="37"[^>]*>', xml):
+        start = m.start()
+        depth = 1  # 当前 <p:cTn> 位于外层 <p:par> 之内，需找到与外层对应的 </p:par>
+        pos = m.end()
+        end = None
+        for tag in _PAR_TAG_RE.finditer(xml, pos):
+            is_close = bool(tag.group(1))
+            is_self_closing = (not is_close) and tag.group(2).rstrip().endswith("/")
+            if is_self_closing:
+                continue
+            if is_close:
+                depth -= 1
+                if depth == 0:
+                    end = tag.end()
+                    break
+            else:
+                depth += 1
+        if end is not None:
+            blocks.append(_SpanBlock(start, end, xml[start:end]))
+    return blocks
 
 
 def _slide_part_names(entries):
-    """页序 → 幻灯片部件名。不能假设第 N 页就是 slideN.xml。"""
+    """页序 → 幻灯片部件名（使用 lxml 解析，兼容绝对路径 /ppt/slides/ 与相对路径 slides/）。"""
+    import posixpath
+    from lxml import etree
+
     pres = entries.get("ppt/presentation.xml")
     rels = entries.get("ppt/_rels/presentation.xml.rels")
     if not pres or not rels:
         return {}
+    try:
+        rels_root = etree.fromstring(rels)
+        pres_root = etree.fromstring(pres)
+    except etree.XMLSyntaxError:
+        return {}
+
     rid_to_target = {}
-    for m in re.finditer(r"<Relationship\b([^>]*)/?>", rels.decode("utf-8")):
-        attrs = dict(re.findall(r'([\w:]+)="([^"]*)"', m.group(1)))
-        target = (attrs.get("Target") or "").lstrip("/")
-        if attrs.get("Id") and target.startswith("slides/"):
-            rid_to_target[attrs["Id"]] = "ppt/" + target
-    order = re.findall(r'<p:sldId\b[^>]*r:id="([^"]+)"', pres.decode("utf-8"))
+    for el in rels_root.iter():
+        if not isinstance(el.tag, str) or el.tag.rsplit("}", 1)[-1] != "Relationship":
+            continue
+        rid = el.get("Id")
+        target = (el.get("Target") or "").strip().replace("\\", "/")
+        if not rid or not target:
+            continue
+        if target.startswith("/"):
+            norm = posixpath.normpath(target.lstrip("/"))
+        else:
+            norm = posixpath.normpath(posixpath.join("ppt", target))
+        if norm.startswith("ppt/slides/"):
+            rid_to_target[rid] = norm
+
+    r_id_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    order = []
+    for el in pres_root.iter():
+        if isinstance(el.tag, str) and el.tag.rsplit("}", 1)[-1] == "sldId":
+            rid = el.get(r_id_attr) or el.get("r:id")
+            if rid:
+                order.append(rid)
     return {i + 1: rid_to_target[rid] for i, rid in enumerate(order) if rid in rid_to_target}
 
 
@@ -512,7 +616,8 @@ def apply_spec(deck, spec, backup=None, keep_work=False, spec_path=None):
     app = None
     pres = None
     try:
-        app = win32.DispatchEx("PowerPoint.Application")
+        import com_utils
+        app, had_open = com_utils.acquire_powerpoint()
         pres = app.Presentations.Open(work, WithWindow=False, ReadOnly=False)
 
         pages = sorted(int(s["slide"]) for s in spec["slides"])
@@ -569,7 +674,7 @@ def apply_spec(deck, spec, backup=None, keep_work=False, spec_path=None):
         pres.Save()
         pres.Close()
         pres = None
-        app.Quit()
+        com_utils.safe_quit_powerpoint(app, had_open)
         app = None
     except Exception:
         try:
@@ -579,7 +684,7 @@ def apply_spec(deck, spec, backup=None, keep_work=False, spec_path=None):
             print(f"[warn] 工作副本 Close 失败：{close_exc}")
         try:
             if app is not None:
-                app.Quit()
+                com_utils.safe_quit_powerpoint(app, had_open)
         except Exception as quit_exc:
             print(f"[warn] PowerPoint Quit 失败：{quit_exc}")
         if os.path.exists(work):

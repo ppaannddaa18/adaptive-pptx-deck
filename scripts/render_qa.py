@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -122,7 +123,8 @@ def summarize(checks):
 def _powerpoint_pdf(deck, outdir):
     """用 PowerPoint COM 导出 PDF；失败抛 RenderQAError，不切换引擎。"""
     try:
-        import win32com.client as win32
+        import com_utils
+        app, had_open = com_utils.acquire_powerpoint()
     except ImportError as exc:
         raise RenderQAError(
             "PowerPoint 渲染需要 pywin32（pip install pywin32）；"
@@ -131,7 +133,6 @@ def _powerpoint_pdf(deck, outdir):
     deck = os.path.abspath(deck)
     outdir = os.path.abspath(outdir)
     pdf = os.path.join(outdir, "deck.pdf")
-    app = win32.DispatchEx("PowerPoint.Application")
     pres = None
     primary = None
     try:
@@ -147,7 +148,7 @@ def _powerpoint_pdf(deck, outdir):
         except Exception as exc:  # COM 边界
             cleanup_errors.append(f"关闭演示文稿失败：{exc}")
     try:
-        app.Quit()
+        com_utils.safe_quit_powerpoint(app, had_open)
     except Exception as exc:  # COM 边界
         cleanup_errors.append(f"退出 PowerPoint 失败：{exc}")
 
@@ -295,6 +296,12 @@ def _changed_mask(diff):
     return mask.point(lambda value: 255 if value > 0 else 0)
 
 
+def _slide_sort_key(path: str) -> tuple[int, str]:
+    name = os.path.basename(path)
+    m = re.search(r"slide-(\d+)\.png$", name, re.IGNORECASE)
+    return (int(m.group(1)) if m else 10**9, name)
+
+
 def compare(baseline_dir, after_dir, threshold=0.001, outdir=None):
     """逐页比对两个渲染目录，返回 ``(results, ok)``。
 
@@ -303,8 +310,8 @@ def compare(baseline_dir, after_dir, threshold=0.001, outdir=None):
     不得返回空结果并判通过（F60，契约 §5.2）。
     ``outdir`` 给出时，差异图写到 ``outdir/diff/diff-*.png``（F62）。
     """
-    base = sorted(glob.glob(os.path.join(baseline_dir, "slide-*.png")))
-    after = sorted(glob.glob(os.path.join(after_dir, "slide-*.png")))
+    base = sorted(glob.glob(os.path.join(baseline_dir, "slide-*.png")), key=_slide_sort_key)
+    after = sorted(glob.glob(os.path.join(after_dir, "slide-*.png")), key=_slide_sort_key)
     if not base and not after:
         raise RenderQAError(
             f"baseline 与 after 都没有 slide-*.png，无法比对：{baseline_dir} / {after_dir}")

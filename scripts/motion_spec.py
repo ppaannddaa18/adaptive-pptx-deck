@@ -447,6 +447,11 @@ def _decide_page_v2(shapes, archetype, page_index, variant, state, cfg, profile_
         if follower and cls not in gesture_free:
             narrowed = [f for f in allowed if f in {"fade", "zoom", "reveal"}]
             allowed = narrowed or ["fade"]
+        # 硬预算守卫：若剩余手势配额不足且存在非手势合法族，直接排除手势族，避免软罚分被兜底放行
+        if cls not in gesture_free and len(members) + gestures_used > budget:
+            non_gesture = [f for f in allowed if f not in gesture_families]
+            if non_gesture:
+                allowed = non_gesture
 
         total_so_far = max(1, state.get("total", 0))
         # 首选族优先；同版式重复出现时按 variant 轮换，重排轮次再加偏移
@@ -686,11 +691,16 @@ def _plan_page(slide, archetype, roles, skip, palettes, comp_palettes, cfg, stat
 
 
 def _budget_for(cfg, palettes):
+    profiles_cfg = cfg.get("profiles") or {}
+    for name in palettes.get("__names__", []):
+        pcfg = profiles_cfg.get(name)
+        if isinstance(pcfg, dict) and pcfg.get("gesture_budget") is not None:
+            return int(pcfg["gesture_budget"])
     budgets = cfg.get("motion_budget_per_page", {})
     if isinstance(budgets, dict):
         for name in palettes.get("__names__", []):
             if name in budgets:
-                return budgets[name]
+                return int(budgets[name])
         return int(budgets.get("restrained", 2))
     return int(budgets)
 
@@ -1562,6 +1572,7 @@ def _build_auto(inventory, profile, overrides=None, cap_override=None, brief=Non
     cfg["follow_intra_ms"] = cfg_all.get("follow_intra_ms", 15)
     cfg["follow_window_ms"] = cfg_all.get("follow_window_ms", 80)
     cfg["reveal_direction"] = cfg_all.get("reveal_direction", {})
+    cfg["profiles"] = cfg_all.get("profiles", {})
     model = str(cfg_all.get("selection_model", "v1")).lower()
 
     profile_name = profile.get("name", "restrained")

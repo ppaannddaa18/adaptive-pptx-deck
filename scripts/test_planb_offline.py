@@ -2107,6 +2107,477 @@ class PlanBOfflineTests(unittest.TestCase):
         gf_chk = next(c for c in checks_ma if c["name"] == "track_!!hero_p01_not_graphic_frame")
         self.assertFalse(gf_chk["ok"])
 
+    def test_24_audit_p0_com_utils_svg_morph_guide_and_motion(self):
+        """审计回归 4（P0）：COM 安全退出、morph-only 豁免、SVG 等比映射/多子路径/梯度、svg_lint、morph 遮罩与延迟、guide/motion_apply。"""
+        import contextlib
+        import com_utils
+        import guide
+        import inspect_deck
+        import morph_apply
+        import motion_apply
+        import svg_lint
+        import svg_to_dml
+        from lxml import etree
+
+        tmp = os.path.join(self.root, "audit24")
+        os.makedirs(tmp, exist_ok=True)
+        skill_root = os.path.dirname(_HERE)
+        theme, _ = build_deck.resolve_theme("swiss-modern", skill_root)
+
+        # 1) com_utils.safe_quit_powerpoint 保护已有 PowerPoint 实例
+        class _FakePres:
+            def __init__(self, count):
+                self.Count = count
+
+        class _FakeApp:
+            def __init__(self, count):
+                self.Presentations = _FakePres(count)
+                self.quit_called = False
+
+            def Quit(self):
+                self.quit_called = True
+
+        app_open = _FakeApp(0)
+        com_utils.safe_quit_powerpoint(app_open, had_open=True)
+        self.assertFalse(app_open.quit_called)
+        app_busy = _FakeApp(1)
+        com_utils.safe_quit_powerpoint(app_busy, had_open=False)
+        self.assertFalse(app_busy.quit_called)
+        app_idle = _FakeApp(0)
+        com_utils.safe_quit_powerpoint(app_idle, had_open=False)
+        self.assertTrue(app_idle.quit_called)
+
+        # 2) inspect_deck: morph-only + declared animMode="morph-only" 应 EXEMPT 而非 INCOMPLETE
+        checks_mo = []
+
+        def _add_status(name, status, detail, required=False, **kw):
+            checks_mo.append({"name": name, "status": status, "detail": detail, "required": required})
+
+        mo_spec = {"animMode": "morph-only", "slides": [{"slide": 1, "effects": []}]}
+        inspect_deck._choreo_class_checks(
+            mo_spec["slides"],
+            mo_spec,
+            lambda n, ok, d: _add_status(n, inspect_deck.PASS if ok else inspect_deck.FAIL, d),
+            _add_status,
+            morph_only=True,
+            declared_morph_only=True,
+        )
+        by_n = {c["name"]: c for c in checks_mo}
+        self.assertEqual(by_n["choreo_checks_skipped"]["status"], inspect_deck.EXEMPT)
+        self.assertEqual(by_n["title_signature"]["status"], inspect_deck.EXEMPT)
+
+        # 3) svg_to_dml: sample_arch.svg 等比映射不压扁圆点、Z 多子路径、百分比 stop-opacity 与对角渐变
+        with open(os.path.join(skill_root, "assets", "sample_arch.svg"), "r", encoding="utf-8") as fh:
+            sample_svg = fh.read()
+        prs_svg = Presentation()
+        prs_svg.slide_width = Pt(960)
+        prs_svg.slide_height = Pt(540)
+        sl_svg = prs_svg.slides.add_slide(prs_svg.slide_layouts[6])
+        svg_to_dml.compile_svg_to_slide(sl_svg, sample_svg, theme, target_box=(48, 128, 864, 376), slide_w_pt=960.0, slide_h_pt=540.0)
+        sh_map = {sh.name: sh for sh in sl_svg.shapes}
+        self.assertIn("q_dot0", sh_map)
+        self.assertAlmostEqual(sh_map["q_dot0"].width.pt, sh_map["q_dot0"].height.pt, places=1)
+        self.assertGreaterEqual(sh_map["r_card0"].top.pt, 128.0)
+
+        sl_grad = prs_svg.slides.add_slide(prs_svg.slide_layouts[6])
+        grad_svg = (
+            '<svg viewBox="0 0 200 100">'
+            '<defs><linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">'
+            '<stop offset="0%" stop-color="#1E40AF" stop-opacity="50%"/>'
+            '<stop offset="100%" stop-color="#0EA5E9" stop-opacity="100%"/>'
+            '</linearGradient></defs>'
+            '<rect x="10" y="10" width="80" height="40" fill="url(#g1)" data-role="r_g"/>'
+            '<path d="M 10 60 L 40 60 L 40 80 Z L 80 80 L 80 90 Z" fill="#1E40AF" data-role="q_p"/>'
+            '</svg>'
+        )
+        svg_to_dml.compile_svg_to_slide(sl_grad, grad_svg, theme, target_box=(48, 128, 864, 376), slide_w_pt=960.0, slide_h_pt=540.0)
+        g_map = {sh.name: sh for sh in sl_grad.shapes}
+        self.assertIn("r_g", g_map)
+        self.assertIn("q_p", g_map)
+        self.assertEqual(len(g_map["q_p"]._element.findall(".//" + qn("a:path"))), 2)
+
+        # 4) svg_lint: 无 theme 告警未解析令牌、重复 id、circle 越界、tspan 小字号、双 image 累加拦截
+        r_tok = svg_lint.lint_svg('<svg viewBox="0 0 960 540"><rect x="40" y="40" width="80" height="40" fill="{{missing_tok}}"/></svg>')
+        self.assertTrue(any("missing_tok" in w for w in r_tok["warnings"]))
+        r_dup_id = svg_lint.lint_svg(
+            '<svg viewBox="0 0 960 540">'
+            '<rect id="r_a" x="40" y="40" width="60" height="30" fill="#111111"/>'
+            '<rect id="r_a" x="120" y="40" width="60" height="30" fill="#222222"/>'
+            '</svg>'
+        )
+        self.assertFalse(r_dup_id["ok"])
+        r_oob = svg_lint.lint_svg('<svg viewBox="0 0 960 540"><circle cx="1020" cy="100" r="30" fill="#111111"/></svg>')
+        self.assertFalse(r_oob["ok"])
+        self.assertTrue(any("画布之外" in e for e in r_oob["errors"]))
+        r_ts = svg_lint.lint_svg('<svg viewBox="0 0 960 540"><text x="40" y="40" font-size="14"><tspan font-size="4">tiny</tspan></text></svg>')
+        self.assertFalse(r_ts["ok"])
+        r_2img = svg_lint.lint_svg(
+            '<svg viewBox="0 0 960 540">'
+            '<image href="a.png" x="0" y="0" width="480" height="540"/>'
+            '<image href="b.png" x="480" y="0" width="480" height="540"/>'
+            '</svg>'
+        )
+        self.assertFalse(r_2img["ok"])
+
+        # 5) morph_apply: _pic_to_sp 保留椭圆裁切遮罩 + _sync_spec 保留 morph-entry 同步延迟
+        prs_m = Presentation()
+        sl_m = prs_m.slides.add_slide(prs_m.slide_layouts[6])
+        pic_p = _make_photo_file(os.path.join(tmp, "m.jpg"), 45)
+        pic_sh = sl_m.shapes.add_picture(pic_p, Pt(40), Pt(40), Pt(200), Pt(200))
+        sp_pr = pic_sh._element.find(qn("p:spPr"))
+        for old_g in list(sp_pr.findall(qn("a:prstGeom"))):
+            sp_pr.remove(old_g)
+        ell = etree.SubElement(sp_pr, qn("a:prstGeom"), prst="ellipse")
+        etree.SubElement(ell, qn("a:avLst"))
+        converted = morph_apply._pic_to_sp(pic_sh._element)
+        self.assertEqual(converted.tag, qn("p:sp"))
+        prst_g = converted.find(".//" + qn("a:prstGeom"))
+        self.assertIsNotNone(prst_g)
+        self.assertEqual(prst_g.get("prst"), "ellipse")
+
+        sync_p = os.path.join(tmp, "mspec.json")
+        with open(sync_p, "w", encoding="utf-8") as fh:
+            json.dump({
+                "slides": [{
+                    "slide": 2,
+                    "effects": [{
+                        "shape": "r_card0", "role": "morph-entry", "effectId": 10,
+                        "durationMs": 320, "delayMs": 120, "family": "fade", "class": "container",
+                    }],
+                }]
+            }, fh)
+        synced = morph_apply._sync_spec({
+            "tracks": [{"name": "!!hero", "members": {"2": "r_card0"}}],
+            "slides": [2],
+            "add_entrances": [{"slide": 2, "shape": "!!hero", "effectId": 10, "durationMs": 320, "delayMs": 900}],
+        }, sync_p)
+        self.assertEqual(synced["slides"][0]["effects"][0]["delayMs"], 120)
+
+        # 6) guide: table/kpis/compare 轮转、init 保留空副标题、next 识别 morph_first
+        b12 = guide._make_brief("测试", "副标", 12, "swiss-modern", None)
+        archs = [p["archetype"] for p in b12["pages"]]
+        for need in ("kpis", "compare", "table"):
+            self.assertIn(need, archs)
+        init_dir = os.path.join(tmp, "init_empty")
+        self.assertEqual(guide.main(["init", "--out", init_dir, "--title", "T", "--subtitle", "", "--pages", "3", "--yes"]), 0)
+        with open(os.path.join(init_dir, "brief.json"), "r", encoding="utf-8") as fh:
+            b_init = json.load(fh)
+        self.assertEqual(b_init["pages"][0]["subtitle"], "")
+
+        nxt_dir = os.path.join(tmp, "next_mf")
+        os.makedirs(os.path.join(nxt_dir, "build", "morph_first"), exist_ok=True)
+        with open(os.path.join(nxt_dir, "brief.json"), "w", encoding="utf-8") as fh:
+            json.dump({"theme": "swiss-modern", "pages": [{"archetype": "cover", "title": "A"}]}, fh)
+        with open(os.path.join(nxt_dir, "build", "deck_shapes.json"), "w", encoding="utf-8") as fh:
+            json.dump({"slides": []}, fh)
+        with open(os.path.join(nxt_dir, "deck.pptx"), "wb") as fh:
+            fh.write(b"PK")
+        with open(os.path.join(nxt_dir, "deck_morph_anim.pptx"), "wb") as fh:
+            fh.write(b"PK")
+        with open(os.path.join(nxt_dir, "build", "morph_first", "anim_spec.json"), "w", encoding="utf-8") as fh:
+            json.dump({"slides": []}, fh)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_n = guide.main(["next", "--out", nxt_dir])
+        self.assertEqual(rc_n, 0)
+        self.assertIn("inspect_deck.py", buf.getvalue())
+        self.assertIn("deck_morph_anim.pptx", buf.getvalue())
+
+        # 7) motion_apply: lxml 解析属性乱序/descr/绝对路径 slide / 嵌套 p:par
+        xml_sample = (
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+            '<p:cSld><p:spTree><p:sp><p:nvSpPr>'
+            '<p:cNvPr descr="alt" name="t_title" id="42"/>'
+            '</p:nvSpPr></p:sp></p:spTree></p:cSld>'
+            '<p:timing><p:tnLst><p:par><p:cTn id="1" presetID="37">'
+            '<p:childTnLst><p:par><p:cTn id="2"/></p:par>'
+            '<p:spTgt spid="42"/></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing></p:sld>'
+        )
+        self.assertEqual(motion_apply._spid_names(xml_sample), {"42": "t_title"})
+        r_blocks = motion_apply._rise_blocks(xml_sample)
+        self.assertEqual(len(r_blocks), 1)
+        self.assertIn('spid="42"', r_blocks[0].group(0))
+
+    def test_25_audit_p1_charts_archetypes_template_patch_motion_studio(self):
+        """审计回归 5（P1）：原生横条轴标与数值格式、原型边界、模板修补、动效预算/fixups 与 Studio 安全头。"""
+        import threading
+        import urllib.error
+        import urllib.request
+        import archetypes
+        import motion_spec
+        import native_chart_kit
+        import patch_deck
+        import preview_studio
+        import template_bind
+        from lxml import etree
+        from retrofit import spec_fixups
+
+        tmp = os.path.join(self.root, "audit25")
+        os.makedirs(tmp, exist_ok=True)
+        skill_root = os.path.dirname(_HERE)
+        theme, _ = build_deck.resolve_theme("swiss-modern", skill_root)
+
+        # 1) native_chart_kit: hbar 轴标不颠倒 + "+" 数值格式零值保留前缀后缀
+        self.assertEqual(
+            native_chart_kit._excel_num_format("${:+.1f}%", "", [1.2, -0.5, 0.0]),
+            '"$"+0.0"%";"$"-0.0"%";"$"0.0"%"',
+        )
+        prs_ch = Presentation()
+        prs_ch.slide_width = Pt(960)
+        prs_ch.slide_height = Pt(540)
+        sl_ch = prs_ch.slides.add_slide(prs_ch.slide_layouts[6])
+        ch_sh = native_chart_kit.add_native_chart(
+            sl_ch, (48, 128, 600, 320),
+            {"type": "hbar", "categories": ["A", "B"], "series": [{"name": "S", "values": [10, 20]}],
+             "x_label": "收入(亿元)", "y_label": "区域"},
+            theme,
+        )
+        self.assertEqual(ch_sh.chart.category_axis.axis_title.text_frame.text, "区域")
+        self.assertEqual(ch_sh.chart.value_axis.axis_title.text_frame.text, "收入(亿元)")
+
+        # 2) archetypes: kpis 自定义 accent / closing flip / compare <2 heads / timeline 1 项 / bullets 冒号拆分 / table 双注
+        brief_arch = {
+            "theme": "academic-green",
+            "pages": [
+                {"archetype": "kpis", "title": "KPI", "items": [{"value": "99%", "label": "达标", "accent": "#D97706"}]},
+                {"archetype": "compare", "title": "单列对比", "heads": ["仅一列"], "rows": [{"label": "指标", "a": "1", "b": "2"}]},
+                {"archetype": "timeline", "title": "单节点", "items": [{"when": "2026", "what": "上线"}]},
+                {"archetype": "bullets", "title": "自动拆标题", "items": ["核心结论：必须保留冒号前作为标题"]},
+                {"archetype": "table", "title": "双注释表格", "headers": ["项", "值"], "rows": [["A", "1"]], "caption": "注：表底说明", "takeaway": "关键洞察结论"},
+                {"archetype": "closing", "title": "致谢", "flip": True},
+            ],
+        }
+        bp = os.path.join(tmp, "arch.json")
+        op = os.path.join(tmp, "arch.pptx")
+        with open(bp, "w", encoding="utf-8") as fh:
+            json.dump(brief_arch, fh, ensure_ascii=False)
+        build_deck.build(bp, op)
+        prs_a = Presentation(op)
+        # table 页同时包含 caption 与 takeaway
+        tbl_texts = " ".join(sh.text_frame.text for sh in prs_a.slides[4].shapes if sh.has_text_frame)
+        self.assertIn("表底说明", tbl_texts)
+        self.assertIn("关键洞察结论", tbl_texts)
+        # closing(flip=True) 左侧书脊应翻转至右侧 (> 480pt)
+        spine = next(sh for sh in prs_a.slides[5].shapes if sh.name == "a_block")
+        self.assertGreater(spine.left.pt, 480.0)
+
+        # 3) template_bind: 清除 mc:AlternateContent 内 p:transition + 多缺失图片唯一 c_fig2_ph
+        prs_tb = Presentation()
+        sl_tb = prs_tb.slides.add_slide(prs_tb.slide_layouts[6])
+        sl_tb._element.append(etree.fromstring(
+            '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+            'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+            '<mc:Choice Requires="p159"><p:transition><p:fade/></p:transition></mc:Choice>'
+            '</mc:AlternateContent>'
+        ))
+        template_bind._strip_slide_timing_and_transition(sl_tb._element)
+        self.assertIsNone(sl_tb._element.find(".//" + qn("p:transition")))
+
+        # 4) patch_deck: 同段二次跨 run 替换 + replace_table 换行 + replace_image 裁切 srcRect
+        prs_pd = Presentation()
+        prs_pd.slide_width = Pt(960)
+        prs_pd.slide_height = Pt(540)
+        sl_pd = prs_pd.slides.add_slide(prs_pd.slide_layouts[6])
+        tb = sl_pd.shapes.add_textbox(Pt(40), Pt(40), Pt(400), Pt(60))
+        tb.name = "b_multi"
+        p0 = tb.text_frame.paragraphs[0]
+        r1 = p0.add_run(); r1.text = "foo "
+        r2 = p0.add_run(); r2.text = "bar and foo "
+        r3 = p0.add_run(); r3.text = "bar"
+        tbl = sl_pd.shapes.add_table(2, 1, Pt(40), Pt(120), Pt(300), Pt(100))
+        tbl.name = "c_tbl"
+        tall_img = os.path.join(tmp, "tall.jpg")
+        Image.new("RGB", (200, 600), (40, 120, 200)).save(tall_img)
+        pic = sl_pd.shapes.add_picture(tall_img, Pt(400), Pt(120), Pt(300), Pt(100))
+        pic.name = "c_pic"
+        pd_in = os.path.join(tmp, "pd_in.pptx")
+        pd_out = os.path.join(tmp, "pd_out.pptx")
+        prs_pd.save(pd_in)
+        ops_p = os.path.join(tmp, "pd_ops.json")
+        with open(ops_p, "w", encoding="utf-8") as fh:
+            json.dump({"patches": [{
+                "page": 1,
+                "replace_text": [{"shape": "b_multi", "match": "foo bar", "text": "OK"}],
+                "replace_table": [{"shape": "c_tbl", "cells": [[0, 0, "Header"], [1, 0, "Line1\nLine2"]]}],
+                "replace_image": [{"shape": "c_pic", "path": tall_img}],
+            }]}, fh)
+        patch_deck.patch_deck(pd_in, pd_out, ops_path=ops_p)
+        prs_pd2 = Presentation(pd_out)
+        s_pd2 = prs_pd2.slides[0]
+        tb2 = next(sh for sh in s_pd2.shapes if sh.name == "b_multi")
+        self.assertEqual(tb2.text_frame.paragraphs[0].text, "OK and OK")
+        tbl2 = next(sh for sh in s_pd2.shapes if sh.name == "c_tbl").table
+        self.assertEqual(len(tbl2.cell(1, 0).text_frame.paragraphs), 2)
+        pic2 = next(sh for sh in s_pd2.shapes if sh.name == "c_pic")
+        sr = pic2._element.find(".//" + qn("a:srcRect"))
+        self.assertIsNotNone(sr)
+        self.assertGreater(int(sr.get("t", "0")) + int(sr.get("b", "0")), 0)
+
+        # 5) motion_spec gesture_budget 优先级 + spec_fixups.soften 清空 gesture/from
+        ch_cfg = {
+            "profiles": {"restrained": {"gesture_budget": 2}},
+            "motion_budget_per_page": {"restrained": 6},
+        }
+        self.assertEqual(motion_spec._budget_for(ch_cfg, {"__names__": ["restrained"]}), 2)
+        eff_s = {"shape": "r_c0", "family": "rise", "effect": "RiseSmall", "effectId": 34, "gesture": True, "from": "bottom"}
+        spec_fixups.soften(eff_s)
+        self.assertEqual(eff_s["family"], "fade")
+        self.assertFalse(eff_s["gesture"])
+        self.assertIsNone(eff_s["from"])
+
+        # 6) preview_studio: SVG CSP 沙箱头、nosniff、默认端口跨端口 Origin 403 与非 dict JSON 400
+        st_dir = os.path.join(tmp, "st25")
+        os.makedirs(st_dir, exist_ok=True)
+        bp_st = os.path.join(st_dir, "brief.json")
+        with open(bp_st, "w", encoding="utf-8") as fh:
+            json.dump({"theme": "swiss-modern", "pages": [
+                {"archetype": "svg", "title": "SVG", "svg_file": os.path.join(skill_root, "assets", "sample_arch.svg")},
+            ]}, fh)
+        ctx = preview_studio.StudioContext(bp_st, st_dir)
+        srv = preview_studio.create_server(ctx, host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/slide/1/svg", timeout=5) as r:
+                self.assertIn("sandbox", r.headers.get("Content-Security-Policy", ""))
+                self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+            req_port = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/slide/1",
+                data=b'{"page":{"archetype":"cover","title":"X"}}',
+                headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_p:
+                urllib.request.urlopen(req_port, timeout=5)
+            self.assertEqual(cm_p.exception.code, 403)
+            req_arr = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/slide/1",
+                data=b'[1, 2, 3]',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_a:
+                urllib.request.urlopen(req_arr, timeout=5)
+            self.assertEqual(cm_a.exception.code, 400)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_26_audit_security_p2_and_docs_consistency(self):
+        """审计回归 6（安全/P2/文档）：SSRF/路径穿越、大纲桶合并、deckkit runs 缩放、音频唯一 URI、单次烘焙、自然排序、索引同步与文档去硬编码。"""
+        import wave
+        import deckkit
+        import ingest_source
+        import narration_sync
+        import photo_kit
+        import render_qa
+        import template_probe
+
+        tmp = os.path.join(self.root, "audit26")
+        os.makedirs(tmp, exist_ok=True)
+        skill_root = os.path.dirname(_HERE)
+        theme, _ = build_deck.resolve_theme("swiss-modern", skill_root)
+
+        # 1) ingest_source SSRF + Markdown 路径穿越 + generate_outline 连续桶合并保留表格
+        for bad_url in ("http://127.0.0.1/x", "http://169.254.169.254/latest/meta-data/", "file:///etc/passwd"):
+            with self.assertRaises((ValueError, RuntimeError)):
+                ingest_source._assert_safe_public_url(bad_url)
+        secret_img = os.path.join(tmp, "secret.png")
+        im_s = Image.new("RGB", (260, 260), (200, 10, 10))
+        for k in range(0, 260, 2):
+            im_s.putpixel((k, k), (10, 220, 40))
+        im_s.save(secret_img)
+        sub = os.path.join(tmp, "sub")
+        os.makedirs(sub, exist_ok=True)
+        md_leak = os.path.join(sub, "leak.md")
+        with open(md_leak, "w", encoding="utf-8") as fh:
+            fh.write("# Leak\n\n![x](../secret.png)\n")
+        self.assertEqual(ingest_source._ingest_markdown_or_text(md_leak, min_px=50)["images"], [])
+        md_multi = os.path.join(sub, "multi.md")
+        lines = ["# Report\n"]
+        for i in range(1, 10):
+            lines.append(f"\n## Sec {i}\n- 指标 {i}: {i*10}%\n")
+            if i == 4:
+                lines.append("\n| A | B |\n|---|---|\n| X | 42 |\n")
+        with open(md_multi, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines))
+        ing_out = os.path.join(tmp, "ing_out")
+        self.assertEqual(ingest_source.main(["--input", md_multi, "--out", ing_out, "--outline", "--target-pages", "5"]), 0)
+        with open(os.path.join(ing_out, "source", "design_spec.md"), "r", encoding="utf-8") as fh:
+            spec_txt = fh.read()
+        self.assertIn("Sec 4", spec_txt)
+
+        # 2) deckkit Para(runs=...) 高度估算、大写 align/anchor、显式 run 字号跟随 fit 缩小
+        prs_d = Presentation()
+        prs_d.slide_width = deckkit.pt(960)
+        prs_d.slide_height = deckkit.pt(540)
+        sl_d = prs_d.slides.add_slide(prs_d.slide_layouts[6])
+        p_runs = [deckkit.Para(runs=[{"text": "显式大字号长文本缩放测试" * 8, "size": 24}])]
+        self.assertGreater(deckkit.estimate_height(p_runs, 200, 14), 40)
+        tb = deckkit.add_text(sl_d, (20, 20, 180, 60), p_runs, theme, size=18, align="CENTER", anchor="MIDDLE", margin=(8, 8, 8, 8), fit=True)
+        self.assertLess(tb.text_frame.paragraphs[0].runs[0].font.size.pt, 24.0)
+
+        # 3) narration_sync 同页多次嵌入分配唯一 media PackURI
+        wav1 = os.path.join(tmp, "p1.wav")
+        with wave.open(wav1, "wb") as wf:
+            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(8000); wf.writeframes(b"\x00\x00" * 1600)
+        prs_n = Presentation()
+        sl_n = prs_n.slides.add_slide(prs_n.slide_layouts[6])
+        narration_sync._embed_slide_audio_ooxml(sl_n, wav1, 1)
+        narration_sync._embed_slide_audio_ooxml(sl_n, wav1, 1)
+        uris = {str(r.target_part.partname) for r in sl_n.part.rels.values() if "narration_p01" in str(r.target_part.partname)}
+        self.assertEqual(len(uris), 2)
+
+        # 4) photo_kit prepare_native_bg 单次编码无冗余缓存
+        bg_src = os.path.join(tmp, "bg.png")
+        Image.new("RGB", (320, 180), (40, 120, 200)).save(bg_src)
+        pcache = os.path.join(tmp, "pcache")
+        out_bg = photo_kit.prepare_native_bg(bg_src, 960, 540, {}, theme, pcache, overlay_mode="full")
+        self.assertTrue(out_bg and os.path.isfile(out_bg))
+        self.assertEqual(len([f for f in os.listdir(pcache) if f.endswith(".jpg")]), 1)
+
+        # 5) render_qa 自然数字排序（slide-99 < slide-100）
+        bdir, adir = os.path.join(tmp, "qb"), os.path.join(tmp, "qa")
+        os.makedirs(bdir); os.makedirs(adir)
+        for n in (1, 2, 10, 99, 100):
+            Image.new("RGB", (24, 14), (n, 50, 100)).save(os.path.join(bdir, f"slide-{n:02d}.png"))
+            Image.new("RGB", (24, 14), (n, 50, 100)).save(os.path.join(adir, f"slide-{n:02d}.png"))
+        res_qa, ok_qa = render_qa.compare(bdir, adir)
+        self.assertTrue(ok_qa)
+        self.assertEqual([r["page"] for r in res_qa], ["slide-01.png", "slide-02.png", "slide-10.png", "slide-99.png", "slide-100.png"])
+
+        # 6) template_index 空 --set-slide 抛 ValueError + 同步 catalog.json
+        thome = os.path.join(tmp, "thome")
+        tdir = os.path.join(thome, "library", "demo_tpl")
+        os.makedirs(tdir)
+        idx_p = os.path.join(tdir, "template_index.json")
+        cat_p = os.path.join(thome, "catalog.json")
+        with open(idx_p, "w", encoding="utf-8") as fh:
+            json.dump({"templateId": "demo_tpl", "slides": [{"slide": 1, "kind": "cover", "isAuxiliary": False}]}, fh)
+        with open(cat_p, "w", encoding="utf-8") as fh:
+            json.dump({"formatVersion": 1, "templates": {"demo_tpl": {"reviewed": False}}}, fh)
+        with self.assertRaises(ValueError):
+            template_index.patch_index_review(idx_p, slide_overrides=["1="])
+        template_index.patch_index_review(idx_p, slide_overrides=["1=cover"], mark_reviewed=True)
+        with open(cat_p, "r", encoding="utf-8") as fh:
+            self.assertTrue(json.load(fh)["templates"]["demo_tpl"]["reviewed"])
+
+        # 7) template_probe 单次打开派生主题 + 文档无硬编码用户路径 + 动效预设无禁用 Float(30)
+        tp_pptx = os.path.join(tmp, "tp.pptx")
+        prs_tp = Presentation()
+        prs_tp.slides.add_slide(prs_tp.slide_layouts[6])
+        prs_tp.save(tp_pptx)
+        self.assertEqual(template_probe.derive(tp_pptx)["schema"], 2)
+        for doc_rel in ("SKILL.md", os.path.join("references", "morph.md"), os.path.join("scripts", "retrofit", "README.md")):
+            with open(os.path.join(skill_root, doc_rel), "r", encoding="utf-8") as fh:
+                doc_txt = fh.read()
+            self.assertNotIn("C:\\Users\\Panda", doc_txt)
+        for prof_name in ("restrained.json", "energetic.json"):
+            with open(os.path.join(skill_root, "assets", "motion", prof_name), "r", encoding="utf-8") as fh:
+                prof = json.load(fh)
+            self.assertFalse(any(r.get("id") == 30 for r in prof["roles"].values()))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

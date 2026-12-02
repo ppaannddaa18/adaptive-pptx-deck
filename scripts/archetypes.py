@@ -30,6 +30,7 @@ from deckkit import (  # noqa: E402
     add_rect,
     add_table,
     add_text,
+    contrast_fg,
     fit_size,
     rgb,
     set_run_font,
@@ -923,14 +924,23 @@ def closing(ctx, page):
         return
 
     if dialect == "academic":
-        # 牛津学术专著跋文：左侧 11.5% 墨绿书脊呼应封面 + 右侧上部衬线结语 + 双细线 + 三栏摘要与致谢
-        _block(ctx, ctx.full(0.006, 0.0, 0.115, 1.0), name="a_block", angle=90)
-        add_rect(ctx.slide, ctx.full(0.121, 0.0, 0.003, 1.0), ctx.theme,
-                 fill=_c(ctx, "accent2"), name="a_band")
-        _watermark(ctx, ctx.full(0.01, 0.78, 0.105, 0.14), "END", name="a_wm",
-                   color=_c(ctx, "on_block"), alpha=0.50, align="center", anchor="middle",
-                   size=22 * ctx.scale)
-        tx, tw = 0.13, 0.87
+        # 牛津学术专著跋文：墨绿书脊呼应封面（默认在左，flip=True 时镜像到右侧，与 build_deck 脚注避让一致）
+        if flip:
+            _block(ctx, ctx.full(0.885, 0.0, 0.115, 1.0), name="a_block", angle=90)
+            add_rect(ctx.slide, ctx.full(0.882, 0.0, 0.003, 1.0), ctx.theme,
+                     fill=_c(ctx, "accent2"), name="a_band")
+            _watermark(ctx, ctx.full(0.89, 0.78, 0.105, 0.14), "END", name="a_wm",
+                       color=_c(ctx, "on_block"), alpha=0.50, align="center", anchor="middle",
+                       size=22 * ctx.scale)
+            tx, tw = 0.0, 0.85
+        else:
+            _block(ctx, ctx.full(0.006, 0.0, 0.115, 1.0), name="a_block", angle=90)
+            add_rect(ctx.slide, ctx.full(0.121, 0.0, 0.003, 1.0), ctx.theme,
+                     fill=_c(ctx, "accent2"), name="a_band")
+            _watermark(ctx, ctx.full(0.01, 0.78, 0.105, 0.14), "END", name="a_wm",
+                       color=_c(ctx, "on_block"), alpha=0.50, align="center", anchor="middle",
+                       size=22 * ctx.scale)
+            tx, tw = 0.13, 0.87
         if kicker:
             add_text(ctx.slide, ctx.box(tx, 0.07, tw, 0.036), kicker, ctx.theme,
                      name="k_kicker", size=_ts(ctx, "kicker"), color=_c(ctx, "accent"),
@@ -1228,22 +1238,41 @@ def kpis(ctx, page):
     h = min(0.47, 0.84 - top - 0.03)
     y = top + max(0.048, (0.87 - top - h) * 0.42)
 
+    def _resolve_item_accent(val):
+        if not val or not isinstance(val, str):
+            return None
+        s = val.strip()
+        if s in (ctx.theme.get("colors") or {}):
+            return _c(ctx, s)
+        hx = s.lstrip("#").upper()
+        if len(hx) == 6 and all(ch in "0123456789ABCDEF" for ch in hx):
+            return hx
+        return None
+
     def _draw_metric(i, item, bx, by, bw, bh, *, is_hero=False, top_rule=True):
+        custom_acc = _resolve_item_accent(item.get("accent"))
         if is_hero:
-            _card(ctx, ctx.box(bx, by, bw, bh), name=f"r_card{i}", highlight=True)
+            if custom_acc:
+                _card(ctx, ctx.box(bx, by, bw, bh), name=f"r_card{i}", fill=custom_acc)
+            else:
+                _card(ctx, ctx.box(bx, by, bw, bh), name=f"r_card{i}", highlight=True)
         elif top_rule:
-            # 开放式无外框：仅顶部一条精致结构线
-            rule_col = _c(ctx, "text") if _dialect(ctx) == "swiss" else _c(ctx, "hair")
-            rule_h = 0.0045 if _dialect(ctx) == "swiss" else 0.0025
+            # 开放式无外框：仅顶部一条精致结构线（优先采用 item.accent）
+            rule_col = custom_acc or (_c(ctx, "text") if _dialect(ctx) == "swiss" else _c(ctx, "hair"))
+            rule_h = 0.0045 if (_dialect(ctx) == "swiss" or custom_acc) else 0.0025
             add_rect(ctx.slide, ctx.box(bx, by, bw, rule_h), ctx.theme,
                      fill=rule_col, name=f"k_accent{i}")
 
         pad_x = 0.028 if is_hero else 0.004
-        fg_main = _c(ctx, "on_accent") if is_hero else _c(ctx, "text")
-        fg_sub = _c(ctx, "on_accent") if is_hero else _c(ctx, "muted")
-        fg_unit = _c(ctx, "on_accent") if is_hero else (
-            _c(ctx, "muted") if _is_dark(ctx) else _c(ctx, "dim")
-        )
+        if is_hero and custom_acc:
+            hero_fg = contrast_fg(custom_acc, ctx.theme)
+            fg_main = fg_sub = fg_unit = hero_fg
+        else:
+            fg_main = _c(ctx, "on_accent") if is_hero else (custom_acc or _c(ctx, "text"))
+            fg_sub = _c(ctx, "on_accent") if is_hero else _c(ctx, "muted")
+            fg_unit = _c(ctx, "on_accent") if is_hero else (
+                _c(ctx, "muted") if _is_dark(ctx) else _c(ctx, "dim")
+            )
 
         lab_y = by + (0.046 if is_hero else 0.030)
         lab_para = [Para(item.get("label", ""), opacity=0.90 if is_hero else 1.0, bold=True)]
@@ -1454,8 +1483,10 @@ def split(ctx, page):
             fx = 1.0 - fw
             txt_x = 0.0
             txt_w = 1.0 - ratio - 0.03
-        fy = 0.21 if top > 0.19 else 0.19
-        fh = 0.67 if has_cap else 0.72
+        top_full = (ctx.m + top * ctx.ih) / ctx.H
+        fy = max(0.19, top_full + 0.015)
+        cap_floor = 0.84 if has_cap else 0.91
+        fh = max(0.32, cap_floor - fy)
         _figure(ctx, page, (fx, fy, fw, fh), full_coord=True)
         if has_cap:
             cap_x = 0.0 if side == "left" else (1.0 - ratio + 0.02)
@@ -1464,7 +1495,15 @@ def split(ctx, page):
                      page["caption"], ctx.theme, name="s_cap", size=_ts(ctx, "caption"),
                      color=_c(ctx, "muted"), fit=True)
 
-    blocks = list(page.get("blocks") or [])
+    raw_blocks = list(page.get("blocks") or [])
+    blocks = []
+    for blk in raw_blocks:
+        if isinstance(blk, dict):
+            blocks.append(blk)
+        elif isinstance(blk, str):
+            blocks.append({"h": _item_head(blk), "t": _item_body(blk)})
+        elif blk is not None:
+            blocks.append({"h": "", "t": str(blk)})
     if page.get("body"):
         blocks = [{"h": page.get("body_heading", ""), "t": page["body"]}] + blocks
     callout = page.get("callout")
@@ -1674,7 +1713,16 @@ def compare(ctx, page):
     dialect = _dialect(ctx)
     top = _header(ctx, page)
     rows = page.get("rows") or []
-    heads = page.get("heads") or ["A", "B"]
+    raw_heads = page.get("heads")
+    if isinstance(raw_heads, (list, tuple)):
+        heads = [
+            str(raw_heads[0]) if len(raw_heads) >= 1 else "A",
+            str(raw_heads[1]) if len(raw_heads) >= 2 else "B",
+        ]
+    elif raw_heads:
+        heads = [str(raw_heads), "B"]
+    else:
+        heads = ["A", "B"]
     hl_raw = str(page.get("highlight", "b")).lower()
     hl_col = 0 if hl_raw == "a" else (1 if hl_raw == "b" else -1)
 
@@ -1845,12 +1893,13 @@ def timeline(ctx, page):
     centers = [i * (cw + card_gap) + cw / 2 for i in range(n)]
     base_y = max(top + 0.20, 0.43)
 
-    # 主轨与进度段
+    # 主轨与进度段（仅 >= 2 个节点时绘制水平贯通轨，避免单节点画出 0 长度线段）
     p_start = (ctx.box(centers[0], 0, 0, 0)[0], ctx.box(0, base_y, 0, 0)[1])
-    p_end = (ctx.box(centers[-1], 0, 0, 0)[0], ctx.box(0, base_y, 0, 0)[1])
-    add_line(ctx.slide, p_start, p_end, ctx.theme, color=_c(ctx, "hair"),
-             width=2.2, name="l_tl")
-    if cur > 0:
+    if n > 1:
+        p_end = (ctx.box(centers[-1], 0, 0, 0)[0], ctx.box(0, base_y, 0, 0)[1])
+        add_line(ctx.slide, p_start, p_end, ctx.theme, color=_c(ctx, "hair"),
+                 width=2.2, name="l_tl")
+    if cur > 0 and n > 1:
         p_prog_end = (ctx.box(centers[cur], 0, 0, 0)[0], ctx.box(0, base_y, 0, 0)[1])
         add_line(ctx.slide, p_start, p_prog_end, ctx.theme,
                  color=_c(ctx, "accent"), width=3.2, name="l_prog")
@@ -1906,7 +1955,8 @@ def timeline(ctx, page):
 def bullets(ctx, page):
     """观点/风险页：去生硬黑方框，左栏大号视觉引语+底角锚点 + 右栏开放式呼吸编号列表。"""
     dialect = _dialect(ctx)
-    items = [({"t": it} if isinstance(it, str) else it) for it in (page.get("items") or [])]
+    # 保留原始字符串条目，使 _item_head/_item_body 正常支持「标题：正文」冒号自动拆分
+    items = list(page.get("items") or [])
     takeaway = page.get("takeaway")
 
     if takeaway:
@@ -2227,7 +2277,14 @@ def table(ctx, page):
     take = page.get("takeaway")
     caption = page.get("caption")
     y0 = top + 0.022
-    bottom = 0.785 if take else (0.835 if caption else 0.885)
+    if take and caption:
+        bottom = 0.742
+    elif take:
+        bottom = 0.785
+    elif caption:
+        bottom = 0.835
+    else:
+        bottom = 0.885
     tbl_h = max(0.18, bottom - y0)
 
     n_cols = len(headers) if headers else max((len(r) for r in rows), default=0)
@@ -2268,8 +2325,9 @@ def table(ctx, page):
                  f"表格占位（{exc}）", ctx.theme, name="c_tbl_ph_t",
                  size=_ts(ctx, "caption"), color=_c(ctx, "dim"), align="center", fit=False)
         return
-    if caption and not take:
-        add_text(ctx.slide, ctx.box(0.0, bottom + 0.012, 1.0, 0.042),
+    if caption:
+        cap_h = 0.036 if take else 0.042
+        add_text(ctx.slide, ctx.box(0.0, bottom + 0.008, 1.0, cap_h),
                  str(caption), ctx.theme, name="s_cap",
                  size=_ts(ctx, "caption"), color=_c(ctx, "muted"), fit=True)
     if take:

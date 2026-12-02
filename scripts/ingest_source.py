@@ -773,11 +773,63 @@ class _CleanHTMLParser(HTMLParser):
             self._buf.append(data)
 
 
+def _assert_safe_public_url(url: str) -> None:
+    """阻断非 HTTP(S) 协议以及指向环回/私网/链路本地/云元数据地址的 SSRF 请求。"""
+    import ipaddress
+    import socket
+
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"仅允许 http/https 远程地址，收到：{parsed.scheme!r}")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError(f"远程地址缺少主机名：{url!r}")
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
+        raise ValueError(f"禁止抓取本机地址（SSRF 防护）：{host}")
+
+    def _check_ip(ip_str: str) -> None:
+        ip = ipaddress.ip_address(ip_str)
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ValueError(f"禁止抓取内网/环回/保留地址（SSRF 防护）：{host} -> {ip}")
+
+    try:
+        _check_ip(host)
+        return
+    except ValueError as exc:
+        if "SSRF" in str(exc):
+            raise
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
+    except socket.gaierror as exc:
+        raise ValueError(f"无法解析主机名 {host}：{exc}") from exc
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr:
+            _check_ip(sockaddr[0])
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """校验每一次 HTTP 重定向目标，防止经公网 302 跳转至内网/元数据地址。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _assert_safe_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _ingest_html_or_url(target: str, *, min_px: int, timeout: int = 25) -> dict[str, Any]:
     is_remote = _is_url(target)
     if is_remote:
+        _assert_safe_public_url(target)
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
         req = urllib.request.Request(target, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw_bytes = resp.read(20 * 1024 * 1024 + 1)
             if len(raw_bytes) > 20 * 1024 * 1024:
                 raise ValueError("远程网页响应体超过 20MB 安全上限")
@@ -965,8 +1017,14 @@ def _ingest_markdown_or_text(path: str, *, min_px: int) -> dict[str, Any]:
             target = target.strip().strip('"').strip("'")
             if not _is_url(target) and not target.startswith("data:"):
                 img_path = target if os.path.isabs(target) else os.path.normpath(os.path.join(base_dir, target))
-                if os.path.isfile(img_path):
-                    with open(img_path, "rb") as ifh:
+                real_base = os.path.realpath(base_dir)
+                real_img = os.path.realpath(img_path)
+                try:
+                    in_base = os.path.commonpath([real_base, real_img]) == real_base
+                except ValueError:
+                    in_base = False
+                if in_base and os.path.isfile(real_img):
+                    with open(real_img, "rb") as ifh:
                         meta, err = _validate_image_blob(ifh.read(), min_px=min_px)
                     if err:
                         filtered_reasons[err] += 1
@@ -1231,12 +1289,31 @@ def generate_outline(
         imgs_by_loc.setdefault((str(im.get("source") or ""), str(im.get("location") or "")), []).append(im)
 
     deck_title = title or (sections[0]["title"] if sections else "演示文稿策略蓝图")
-    # 合并过碎章节以贴近目标页数
+    # 合并过碎章节以贴近目标页数（按连续桶合并而非丢弃中间章节，避免静默丢失事实/表格/配图）
     body_budget = max(3, (int(target_pages) - 3) if target_pages else min(16, max(5, len(sections))))
-    grouped_secs = sections[:body_budget] if len(sections) <= body_budget else [
-        sections[int(round(i * (len(sections) - 1) / max(1, body_budget - 1)))]
-        for i in range(body_budget)
-    ]
+    if len(sections) <= body_budget:
+        grouped_secs = [
+            {**s, "_members": [(str(s.get("source") or ""), str(s.get("location") or ""))]}
+            for s in sections
+        ]
+    else:
+        grouped_secs = []
+        n_sec = len(sections)
+        for bi in range(body_budget):
+            lo = int(bi * n_sec / body_budget)
+            hi = int((bi + 1) * n_sec / body_budget)
+            bucket = sections[lo:max(lo + 1, hi)]
+            lead = bucket[0]
+            merged_titles = " / ".join(dict.fromkeys(str(s.get("title") or "").strip() for s in bucket if str(s.get("title") or "").strip()))
+            merged_snippet = " ".join(str(s.get("snippet") or "").strip() for s in bucket if str(s.get("snippet") or "").strip())
+            grouped_secs.append({
+                "source": lead.get("source") or "",
+                "location": lead.get("location") or "",
+                "title": (merged_titles[:48] + "…") if len(merged_titles) > 48 else (merged_titles or str(lead.get("title") or "")),
+                "level": lead.get("level", 1),
+                "snippet": merged_snippet[:480],
+                "_members": [(str(s.get("source") or ""), str(s.get("location") or "")) for s in bucket],
+            })
 
     slides_plan: list[dict[str, Any]] = [
         {
@@ -1264,11 +1341,15 @@ def generate_outline(
     svg_count = 0
     svg_cap = max(1, int(math.floor((len(grouped_secs) + 3) * 0.30)))
     for sec in grouped_secs:
-        src_k = str(sec.get("source") or "")
         loc = str(sec.get("location") or "")
-        loc_tables = tables_by_loc.get((src_k, loc), [])
-        loc_metrics = metrics_by_loc.get((src_k, loc), [])
-        loc_imgs = imgs_by_loc.get((src_k, loc), [])
+        members = sec.get("_members") or [(str(sec.get("source") or ""), loc)]
+        loc_tables: list[dict[str, Any]] = []
+        loc_metrics: list[dict[str, Any]] = []
+        loc_imgs: list[dict[str, Any]] = []
+        for mk in members:
+            loc_tables.extend(tables_by_loc.get(mk, []))
+            loc_metrics.extend(metrics_by_loc.get(mk, []))
+            loc_imgs.extend(imgs_by_loc.get(mk, []))
         arch, channel, reason = _recommend_slide_plan(sec, bool(loc_tables), len(loc_metrics), bool(loc_imgs))
         # 守住 SVG 比例护栏（≤30%），防全稿滥用 SVG
         if channel == "svg":

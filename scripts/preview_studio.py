@@ -234,7 +234,8 @@ class StudioContext:
             has_png = os.path.isfile(png_p)
             png_mtime = int(os.path.getmtime(png_p) * 1000) if has_png else 0
             has_svg = bool(
-                (p.get("archetype") == "svg")
+                (p.get("archetype") in ("svg", "svg_canvas"))
+                or str(p.get("source") or "").strip().lower() == "svg"
                 or p.get("svg")
                 or p.get("svg_file")
             )
@@ -359,8 +360,17 @@ class StudioContext:
                     try:
                         paths, _ = render_qa.render(p_deck, p_qa, dpi=150, engine=self.render_engine)
                         if paths and os.path.isfile(paths[0]):
-                            with open(paths[0], "rb") as fh_png:
-                                safeio.commit_files({self.slide_png_path(page_no): fh_png.read()}, backup_suffix=".pre-studio")
+                            dst_png = self.slide_png_path(page_no)
+                            tmp_png = f"{dst_png}.{os.getpid()}.tmp.png"
+                            try:
+                                shutil.copyfile(paths[0], tmp_png)
+                                os.replace(tmp_png, dst_png)
+                            finally:
+                                if os.path.exists(tmp_png):
+                                    try:
+                                        os.remove(tmp_png)
+                                    except OSError:
+                                        pass
                     except Exception as exc:
                         render_warn = f"单页渲染未完成（{self.render_engine}）：{exc}"
 
@@ -397,11 +407,22 @@ def _make_handler(ctx: StudioContext):
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
-        def _send_bytes(self, status: int, content_type: str, blob: bytes) -> None:
+        def _send_bytes(
+            self,
+            status: int,
+            content_type: str,
+            blob: bytes,
+            *,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(blob)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(blob)
 
@@ -410,19 +431,26 @@ def _make_handler(ctx: StudioContext):
             self._send_bytes(status, "application/json; charset=utf-8", blob)
 
         def _check_origin_and_host(self, *, is_post: bool = False) -> str | None:
+            bound_host = str(getattr(self.server, "server_address", ("127.0.0.1", 0))[0] or "").lower()
             allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+            if bound_host and bound_host not in ("0.0.0.0", "::"):
+                allowed_hosts.add(bound_host)
+            allow_any_host = bound_host in ("0.0.0.0", "::")
+            srv_port = getattr(self.server, "server_port", None)
             host_hdr = (self.headers.get("Host") or "").strip()
-            if host_hdr:
+            if host_hdr and not allow_any_host:
                 parsed_h = urllib.parse.urlparse(f"http://{host_hdr}")
                 if (parsed_h.hostname or "").lower() not in allowed_hosts:
                     return f"禁止非本机 Host 访问：{host_hdr}"
             origin_hdr = (self.headers.get("Origin") or "").strip()
             if origin_hdr:
                 parsed_o = urllib.parse.urlparse(origin_hdr)
-                srv_port = getattr(self.server, "server_port", None)
-                if (parsed_o.hostname or "").lower() not in allowed_hosts:
+                o_host = (parsed_o.hostname or "").lower()
+                if not allow_any_host and o_host not in allowed_hosts:
                     return f"禁止跨源请求：{origin_hdr}"
-                if srv_port is not None and parsed_o.port not in (None, srv_port):
+                # 显式解析默认端口（http=80, https=443），防止 localhost:80 借 port=None 绕过
+                eff_port = parsed_o.port or (443 if parsed_o.scheme == "https" else 80)
+                if srv_port is not None and eff_port != srv_port:
                     return f"禁止跨端口来源请求：{origin_hdr}"
             if is_post:
                 ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -441,7 +469,10 @@ def _make_handler(ctx: StudioContext):
             if length < 0 or length > 8 * 1024 * 1024:
                 raise ValueError(f"请求体过大或非法：{length}")
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("请求 JSON 顶层必须是对象")
+            return parsed
 
         def do_GET(self) -> None:
             err_msg = self._check_origin_and_host(is_post=False)
@@ -485,7 +516,13 @@ def _make_handler(ctx: StudioContext):
                     if raw_flag:
                         self._send_json(HTTPStatus.OK, {"svg": svg_txt, "lint": lint_res})
                     else:
-                        self._send_bytes(HTTPStatus.OK, "image/svg+xml; charset=utf-8", svg_txt.encode("utf-8"))
+                        # 强制沙箱 CSP，阻断直接打开 /api/slide/N/svg 时的同源脚本 XSS
+                        self._send_bytes(
+                            HTTPStatus.OK,
+                            "image/svg+xml; charset=utf-8",
+                            svg_txt.encode("utf-8"),
+                            extra_headers={"Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'"},
+                        )
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知路径：{path}"})

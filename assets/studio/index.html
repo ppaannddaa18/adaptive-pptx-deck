@@ -181,13 +181,16 @@ const S = {
   pinMode: false,
   activeTab: 'form',
   lastEditTab: 'form',
+  formDirty: false,
+  rawDirty: false,
   rebuilding: false,
   _renderSeq: 0,
 };
 
 const STRUCT_KEYS = [
-  'items','steps','rows','headers','blocks','quadrants','lines','kpis','chart','charts',
-  'bullets','stages','events','milestones','cards','left','right','columns','points','quote','number','value','meta'
+  'items','steps','rows','headers','cols','heads','blocks','quadrants','lines','kpis','chart','charts',
+  'bullets','stages','events','milestones','cards','left','right','columns','points','quote','author',
+  'attribution','number','value','meta','image','photo','bg_image','side_image','chrome','svg_file'
 ];
 
 function toast(msg, isErr=false) {
@@ -340,6 +343,8 @@ async function renderCurrentSlide() {
   }
   document.getElementById('fBodyJson').value = Object.keys(subBody).length ? JSON.stringify(subBody, null, 2) : '';
   document.getElementById('rawPageJson').value = JSON.stringify(pageObj, null, 2);
+  S.formDirty = false;
+  S.rawDirty = false;
 
   const mySeq = ++S._renderSeq;
   const svgBox = document.getElementById('svgEditorBox');
@@ -398,7 +403,7 @@ function renderAnnotations() {
 }
 
 function collectEditedPage() {
-  if (S.lastEditTab === 'raw') {
+  if (S.rawDirty || (S.activeTab === 'raw' && !S.formDirty)) {
     return JSON.parse(document.getElementById('rawPageJson').value);
   }
   const orig = JSON.parse(JSON.stringify((S.state.brief.pages || [])[S.curPage - 1] || {}));
@@ -468,11 +473,20 @@ async function doRebuild(full=false) {
 }
 
 function switchTab(name) {
+  if (name === 'raw' && S.formDirty) {
+    try {
+      const synced = collectEditedPage();
+      document.getElementById('rawPageJson').value = JSON.stringify(synced, null, 2);
+      S.formDirty = false;
+    } catch (_) {}
+  }
   S.activeTab = name;
-  if (name === 'form' || name === 'raw') S.lastEditTab = name;
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
   document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === `pane-${name}`));
 }
+
+document.getElementById('pane-form').addEventListener('input', () => { S.formDirty = true; S.rawDirty = false; S.lastEditTab = 'form'; });
+document.getElementById('rawPageJson').addEventListener('input', () => { S.rawDirty = true; S.formDirty = false; S.lastEditTab = 'raw'; });
 
 document.querySelectorAll('.tab').forEach(t => t.onclick = () => switchTab(t.dataset.tab));
 

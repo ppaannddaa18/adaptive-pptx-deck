@@ -647,7 +647,7 @@ def _run(args):
 
     overrides = {}
     if args.archetypes:
-        with open(args.archetypes, encoding="utf-8") as fh:
+        with open(args.archetypes, encoding="utf-8-sig") as fh:
             overrides = {int(k): v for k, v in json.load(fh).items()}
 
     slides_out, brief_pages = [], []

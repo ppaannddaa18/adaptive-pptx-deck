@@ -559,6 +559,8 @@ def parse_svg_path(d: str) -> list[list[tuple]]:
         elif cmd in ("Z", "z"):
             if cur_sub:
                 cur_sub.append(("Z",))
+                subpaths.append(cur_sub)
+                cur_sub = []
             cx, cy = sx, sy
             last_ctrl_c = last_ctrl_q = None
             cmd = ""
@@ -809,6 +811,41 @@ def _parse_viewbox(root: ET.Element) -> tuple[float, float, float, float]:
     return 0.0, 0.0, w, h
 
 
+def _parse_opacity_val(val: Any, default: float = 1.0) -> float:
+    """安全解析 SVG 透明度值（支持小数 0.5 与百分比 50%），非法值回退 default。"""
+    if val is None:
+        return default
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        if s.endswith("%"):
+            v = float(s[:-1].strip()) / 100.0
+        else:
+            v = float(s)
+        if not math.isfinite(v):
+            return default
+        return max(0.0, min(1.0, v))
+    except ValueError:
+        return default
+
+
+def _parse_grad_coord(val: Any, default: float) -> float:
+    """把 linearGradient 坐标统一归一化到 objectBoundingBox 语义 [0..1]（同时支持 % 与裸小数）。"""
+    if val is None:
+        return default
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        if s.endswith("%"):
+            return float(s[:-1].strip()) / 100.0
+        v = float(s)
+        return v
+    except ValueError:
+        return default
+
+
 def _collect_defs(root: ET.Element) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, ET.Element]]:
     gradients: dict[str, dict[str, Any]] = {}
     clip_paths: dict[str, dict[str, Any]] = {}
@@ -818,10 +855,10 @@ def _collect_defs(root: ET.Element) -> tuple[dict[str, dict[str, Any]], dict[str
         tag = strip_ns(el.tag)
         el_id = el.get("id")
         if tag == "linearGradient" and el_id:
-            x1 = parse_length(el.get("x1"), 0.0, 100.0)
-            y1 = parse_length(el.get("y1"), 0.0, 100.0)
-            x2 = parse_length(el.get("x2"), 100.0, 100.0)
-            y2 = parse_length(el.get("y2"), 0.0, 100.0)
+            x1 = _parse_grad_coord(el.get("x1"), 0.0)
+            y1 = _parse_grad_coord(el.get("y1"), 0.0)
+            x2 = _parse_grad_coord(el.get("x2"), 1.0)
+            y2 = _parse_grad_coord(el.get("y2"), 0.0)
             angle = math.degrees(math.atan2(y2 - y1, x2 - x1)) % 360.0
             stops = []
             for st in el:
@@ -833,7 +870,8 @@ def _collect_defs(root: ET.Element) -> tuple[dict[str, dict[str, Any]], dict[str
                     offset = min(1.0, offset / 100.0)
                 raw_col = st.get("stop-color") or st_style.get("stop-color") or "#000000"
                 hx, col_a, _ = parse_color(raw_col)
-                op = float(st.get("stop-opacity") or st_style.get("stop-opacity") or 1.0) * col_a
+                raw_op = st.get("stop-opacity") if st.get("stop-opacity") is not None else st_style.get("stop-opacity")
+                op = _parse_opacity_val(raw_op, 1.0) * col_a
                 if hx:
                     stops.append((max(0.0, min(1.0, offset)), hx, max(0.0, min(1.0, op))))
             if stops:
@@ -1005,7 +1043,7 @@ def _extract_text_lines(
         sz = max(6.0, parse_length(run_attrs.get("font-size"), base_size / max(1e-4, scale_f)) * scale_f)
         hx, ca, _ = parse_color(run_attrs.get("fill"))
         col = hx or base_col
-        op = float(run_attrs.get("opacity", 1.0)) * float(run_attrs.get("fill-opacity", 1.0)) * ca
+        op = _parse_opacity_val(run_attrs.get("opacity"), 1.0) * _parse_opacity_val(run_attrs.get("fill-opacity"), 1.0) * ca
         bold = str(run_attrs.get("font-weight") or "").lower() in ("bold", "700", "800", "900", "600")
         italic = str(run_attrs.get("font-style") or "").lower() == "italic"
         seg: dict[str, Any] = {
@@ -1069,6 +1107,75 @@ def _extract_text_lines(
     return paras, base_size
 
 
+def _estimate_min_content_y(root: ET.Element, vw: float, vh: float) -> float | None:
+    """估算 SVG 可见内容在 viewBox 坐标系下的最小顶边 y（用于判断整页 SVG 是否已自行留出顶部标题区）。"""
+    min_y: float | None = None
+
+    def _upd(y_val: float) -> None:
+        nonlocal min_y
+        if math.isfinite(y_val):
+            min_y = y_val if min_y is None else min(min_y, y_val)
+
+    def _walk(node: ET.Element, mat: tuple[float, float, float, float, float, float]) -> None:
+        tag = strip_ns(node.tag)
+        if tag in ("defs", "clipPath", "marker", "symbol", "linearGradient", "radialGradient", "title", "desc", "metadata"):
+            return
+        tr = node.get("transform")
+        cur_mat = mat_mul(mat, parse_transform(tr)) if tr else mat
+        if tag == "g" or tag == "svg":
+            for ch in node:
+                _walk(ch, cur_mat)
+            return
+        pts: list[tuple[float, float]] = []
+        if tag in ("rect", "image", "use"):
+            x = parse_length(node.get("x"), 0.0, vw)
+            y = parse_length(node.get("y"), 0.0, vh)
+            w = parse_length(node.get("width"), 0.0, vw)
+            h = parse_length(node.get("height"), 0.0, vh)
+            if w > 0 or h > 0:
+                pts = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+        elif tag == "circle":
+            cx = parse_length(node.get("cx"), 0.0, vw)
+            cy = parse_length(node.get("cy"), 0.0, vh)
+            r = parse_length(node.get("r"), 0.0, min(vw, vh))
+            if r > 0:
+                pts = [(cx - r, cy - r), (cx + r, cy - r), (cx - r, cy + r), (cx + r, cy + r)]
+        elif tag == "ellipse":
+            cx = parse_length(node.get("cx"), 0.0, vw)
+            cy = parse_length(node.get("cy"), 0.0, vh)
+            rx = parse_length(node.get("rx"), 0.0, vw)
+            ry = parse_length(node.get("ry"), 0.0, vh)
+            if rx > 0 and ry > 0:
+                pts = [(cx - rx, cy - ry), (cx + rx, cy - ry), (cx - rx, cy + ry), (cx + rx, cy + ry)]
+        elif tag == "line":
+            x1 = parse_length(node.get("x1"), 0.0, vw)
+            y1 = parse_length(node.get("y1"), 0.0, vh)
+            x2 = parse_length(node.get("x2"), 0.0, vw)
+            y2 = parse_length(node.get("y2"), 0.0, vh)
+            pts = [(x1, y1), (x2, y2)]
+        elif tag == "text":
+            x = parse_length(node.get("x"), 0.0, vw)
+            y = parse_length(node.get("y"), 0.0, vh)
+            fs = parse_length(node.get("font-size"), 14.0, vh)
+            pts = [(x, y - fs), (x, y)]
+        elif tag in ("polygon", "polyline"):
+            nums = [float(v) for v in re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", node.get("points") or "")]
+            pts = [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
+        elif tag == "path":
+            for sub in parse_svg_path(node.get("d") or ""):
+                for op in sub:
+                    for coord in op[1:]:
+                        if isinstance(coord, tuple) and len(coord) == 2:
+                            pts.append(coord)
+        for px, py in pts:
+            _, ty = apply_mat(cur_mat, px, py)
+            _upd(ty)
+
+    for ch in root:
+        _walk(ch, IDENTITY)
+    return min_y
+
+
 def compile_svg_to_slide(
     slide,
     svg_text: str,
@@ -1097,13 +1204,28 @@ def compile_svg_to_slide(
     vx, vy, vw, vh = _parse_viewbox(root)
     if target_box is not None:
         tx0, ty0, tw0, th0 = target_box
-        sx = float(tw0) / vw
-        sy = float(th0) / vh
-        base_mat = (sx, 0.0, 0.0, sy, float(tx0) - vx * sx, float(ty0) - vy * sy)
+        slide_ar = float(slide_w_pt) / max(1.0, float(slide_h_pt))
+        vb_ar = float(vw) / max(1.0, float(vh))
+        min_cy = _estimate_min_content_y(root, vw, vh)
+        header_floor_vb = vy + (float(ty0) / max(1.0, float(slide_h_pt))) * vh
+        # 若 SVG 采用全页 viewBox（与幻灯片同比例，如 960x540）且内容本身已避开顶部标题区
+        # （见 references/svg-contract.md），保持全页等比 1:1 映射，避免双倍留白与压扁圆/图标。
+        if abs(vb_ar - slide_ar) <= 0.08 and min_cy is not None and min_cy >= header_floor_vb * 0.72:
+            sc = min(float(slide_w_pt) / vw, float(slide_h_pt) / vh)
+            ox = (float(slide_w_pt) - vw * sc) * 0.5
+            oy = (float(slide_h_pt) - vh * sc) * 0.5
+            base_mat = (sc, 0.0, 0.0, sc, ox - vx * sc, oy - vy * sc)
+        else:
+            # 内容局部图元 SVG：在 target_box 内按等比缩放居中，杜绝非等比拉伸压扁圆与图标。
+            sc = min(float(tw0) / vw, float(th0) / vh)
+            ox = float(tx0) + (float(tw0) - vw * sc) * 0.5
+            oy = float(ty0) + (float(th0) - vh * sc) * 0.5
+            base_mat = (sc, 0.0, 0.0, sc, ox - vx * sc, oy - vy * sc)
     else:
-        sx = float(slide_w_pt) / vw
-        sy = float(slide_h_pt) / vh
-        base_mat = (sx, 0.0, 0.0, sy, -vx * sx, -vy * sy)
+        sc = min(float(slide_w_pt) / vw, float(slide_h_pt) / vh)
+        ox = (float(slide_w_pt) - vw * sc) * 0.5
+        oy = (float(slide_h_pt) - vh * sc) * 0.5
+        base_mat = (sc, 0.0, 0.0, sc, ox - vx * sc, oy - vy * sc)
     slide_area = max(1.0, float(slide_w_pt) * float(slide_h_pt))
 
     gradients, clip_paths, symbols = _collect_defs(root)
@@ -1229,7 +1351,10 @@ def compile_svg_to_slide(
         tag = strip_ns(node.tag)
         if tag in ("defs", "title", "desc", "metadata", "marker", "clipPath", "linearGradient", "radialGradient", "symbol"):
             return
-        if (node.get("display") or "").strip().lower() == "none" or (node.get("visibility") or "").strip().lower() == "hidden":
+        node_style = parse_style(node.get("style"))
+        disp = (node_style.get("display") or node.get("display") or "").strip().lower()
+        vis = (node_style.get("visibility") or node.get("visibility") or "").strip().lower()
+        if disp == "none" or vis == "hidden":
             return
 
         cur_attrs = _merged_attrs(node, inherited)

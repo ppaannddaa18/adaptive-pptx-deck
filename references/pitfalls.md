@@ -76,11 +76,11 @@ auto 编排还会从名字里解析组件（comp）和逻辑单元（unit）：`
   spec 与文件不一致的结果。
 - `inspect_deck.py` 的 `rise_small_travel` 会检查 XML 里不再有 `#ppt_y+1`。
 
-## 7. 模板模式不要和占位符搏斗
+## 7. 模板模式不要盲填任意占位符
 
-任意模板的版式、占位符层级、autofit 行为差异极大。可靠做法是：
-提取模板的页面尺寸、主题色、字体（`template_probe.py`），删除原有页，
-在空白版式上用本技能的版式原型重画。视觉上继承模板的色与字，结构上完全可控。
+任意模板的版式、占位符层级、autofit 行为差异极大，直接往未知占位符硬塞正文容易串行或失控。可靠做法按场景分流：
+- **方案 B 混合编排（默认）**：用 `template_index.py` 建立 `shapePath`（递归组内路径）与文本/图片槽位索引，由 `template_bind.py` 对叙事/氛围页执行原页 OOXML 克隆与槽位原地回填（保留原版式视觉与异形图框遮罩，回填溢出自动触发 `OVERFLOW_FALLBACK` 回退引擎重绘）；
+- **高密度数据/图表/表格页或纯配色复用**：提取模板的页面尺寸、主题色与字体（`template_probe.py`），在空白版式上用本技能引擎原型直接绘制原生图表/表格，并自动继承模板内容页底纹（`<p:bg>`），视觉统一且结构完全可控。
 
 ## 8. 反模式清单
 
@@ -128,7 +128,7 @@ p159:morph`，并带 `mc:Fallback` 的 fade。写完必须做一次另存往返�
 - 把 `p:blipFill` 的子元素放进 `a:blipFill`，`a:blip r:embed` 不变；
 - 照片自带的 `a:ln` 与 `a:effectLst`（阴影/发光）一并复制；没有 `a:ln` 时补
   `a:ln/a:noFill`；
-- 补 `a:prstGeom prst="rect"`；
+- 保留原图 `a:custGeom` / `a:prstGeom` 裁切遮罩，缺失时补 `a:prstGeom prst="rect"`；
 - 加空的 `p:txBody`；
 - 保持 `p:cNvPr` 的 id/name/descr 不变，原位替换。
 - 换壳后静态渲染应与改前一致。`render_qa.py` 默认允许 0.1% 的像素有差异，严格比对要加

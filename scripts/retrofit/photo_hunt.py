@@ -208,7 +208,13 @@ def _sheet(items, out, cols, cell, crop_ratio=None):
                       fill="red", width=3)
         draw.rectangle([cx, cy, cx + cell[0] - 1, cy + cell[1] + 25], outline="black")
         draw.text((cx + 8, cy + cell[1] + 5), f"[{i + 1}]", fill="black")
-    sheet.save(out, "JPEG", quality=88)
+    tmp_out = f"{out}.{os.getpid()}.tmp.jpg"
+    try:
+        sheet.save(tmp_out, "JPEG", quality=88)
+        os.replace(tmp_out, out)
+    finally:
+        if os.path.exists(tmp_out):
+            _safe_remove(tmp_out)
     return out, failures
 
 
@@ -424,17 +430,20 @@ def _provider_local(queries, top, min_w, *, local_dir=None, manifest=None, **_kw
     return [item for _, _, item in pool[:top]]
 
 
-def _provider_wikimedia(queries, top, min_w, *, lic_re, **_kw):
+def _provider_wikimedia(queries, top, min_w, *, lic_re, ratio=None, **_kw):
     picked, seen = [], set()
+    # 过滤（许可/标题/分辨率/非位图）会淘汰大量结果，按 4× 预拉取避免候选饥饿
+    fetch_limit = max(top * 4, 24)
+    min_h = min(min_w * 0.6, max(480.0, min_w / max(1.6, float(ratio)))) if (ratio and ratio > 1.7) else (min_w * 0.6)
     for q in queries:
-        for page in search(q, limit=top, min_width=min_w):
+        for page in search(q, limit=fetch_limit, min_width=min_w):
             info = (page.get("imageinfo") or [{}])[0]
             meta = info.get("extmetadata") or {}
             lic = strip_tags((meta.get("LicenseShortName") or {}).get("value", ""))
             title = page.get("title", "")
             if info.get("mime") not in ("image/jpeg", "image/png", "image/webp"):
                 continue
-            if info.get("width", 0) < min_w or info.get("height", 0) < min_w * 0.6:
+            if info.get("width", 0) < min_w or info.get("height", 0) < min_h:
                 continue
             if not lic_re.search(lic) or BAD_TITLE.search(title):
                 continue
@@ -581,12 +590,16 @@ def _provider_ai_image(queries, top, min_w, *, out_dir, ratio=None, **_kw):
     if ratio is not None:
         choices = [("16:9", 16 / 9), ("4:3", 4 / 3), ("1:1", 1.0), ("3:4", 3 / 4), ("9:16", 9 / 16)]
         ar = min(choices, key=lambda pair: abs(pair[1] - ratio))[0]
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key={urllib.parse.quote(key)}"
+    endpoint = "https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict"
     payload = json.dumps({
         "instances": [{"prompt": f"{prompt}, high resolution editorial photography, no text, no watermark"}],
         "parameters": {"sampleCount": 1, "aspectRatio": ar},
     }).encode("utf-8")
-    req = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json", "User-Agent": UA})
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": UA, "x-goog-api-key": key},
+    )
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.load(resp)
@@ -816,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        with open(args.slots, encoding="utf-8") as fh:
+        with open(args.slots, encoding="utf-8-sig") as fh:
             raw = json.load(fh)
         slots = raw.get("slots") if isinstance(raw, dict) else None
     except Exception as exc:
