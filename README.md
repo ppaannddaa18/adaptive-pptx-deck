@@ -1,5 +1,9 @@
 # Adaptive PPTX Deck (`adaptive-pptx-deck`)
 
+[![Offline Regression Tests](https://github.com/ppaannddaa18/adaptive-pptx-deck/actions/workflows/ci.yml/badge.svg)](https://github.com/ppaannddaa18/adaptive-pptx-deck/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ppaannddaa18/adaptive-pptx-deck)](https://github.com/ppaannddaa18/adaptive-pptx-deck/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 > **中文简介**：一套面向 AI Agent 与工程化交付的**自适应 PowerPoint 演示文稿生产插件（Antigravity Plugin / Agent Skill）**。采用「引擎（Engine）× 主题/模板（Theme / Template）× 简报（Brief）」三层解耦架构，支持从零生成、在线/本地可编辑模板三路混合编排（`template` / `engine` / `svg`）、任意页数自适应、原生可编辑图表与表格、受控 SVG → DrawingML 编译、Morph 贯穿式平滑转场 + 零点击整页同步入场动效，以及四态严格交付校验。
 >
 > **English Summary**: An engineering-grade **Antigravity Plugin & Agent Skill** for generating, retrofitting, and verifying **PowerPoint (`.pptx`)** presentations. Built on a decoupled **Engine / Theme / Brief** architecture with role-named shapes, it supports arbitrary slide counts, hybrid 3-way routing (`template` cloning, `engine` native editable charts/tables, and controlled `svg` → flat DrawingML compilation), **Morph-first (`p159:morph`)** transitions with zero-click `With Previous` choreography, a zero-dependency local Preview Studio, and strict 4-state (`PASS`/`FAIL`/`INCOMPLETE`/`EXEMPT`) quality auditing.

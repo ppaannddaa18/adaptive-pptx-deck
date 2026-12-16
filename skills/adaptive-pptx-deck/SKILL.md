@@ -44,7 +44,7 @@ python "$SK\scripts\guide.py" ingest --input "<源文档.pdf>" --input "<补充.
 python "$SK\scripts\guide.py" outline --out "$OUT"   # 单独重生成 $OUT\source\design_spec.md
 ```
 
-- `ingest_source.py` 提取正文、表格、带量纲量化台账（`data_facts.json`，`F001..`）及高分辨率有效配图（`assets_manifest.json`，自动剔除 `<150px` 垃圾图、纯色块与页眉 logo）。
+- `ingest_source.py` 提取正文（`source_bundle.md`）、表格、带量纲量化台账（`data_facts.json`，`F001..`）及高分辨率有效配图（`assets_manifest.json`，自动剔除 `<150px` 垃圾图、纯色块与页眉 logo）。
 - `design_spec.md` 给出逐页原型、三路路由建议（硬性把关 `svg` 比例 ≤ 30%）及需补配图清单。
 
 ### 第 1 步：写简报（`brief.json`）
@@ -79,7 +79,7 @@ python "$SK\scripts\template_index.py" --dir "$HOME\.adaptive-pptx\templates\lib
     --set-slide 3=agenda --set-slide 14=aux --mark-reviewed
 ```
 
-- **全链路禁位图模板**：`fetch`/`import`/`template_index`/`build_deck`/`local` 五道关口检测原生可编辑文本页占比，`<30%` 或为 0 直接拒收并回滚。
+- **全链路禁位图模板**：`fetch`/`import`/`template_index`/`build_deck`/`local` 五道关口检测原生可编辑文本页占比，`<30%` 或为 0 直接拒收并回滚；入库后由 `template_index.py` 生成索引与 WCAG 达标 `theme.json`，建页时由 `template_bind.py` 执行三路混合绑定。
 - 各 Provider 评分规则、槽位匹配（`shapePath` / `photo_slot` / `decor_art`）、中文防溢出回退及 `<p:bg>` 继承细则见 `references/template-planb.md`。
 
 ### 第 3 步：建页
@@ -137,7 +137,7 @@ python "$SK\scripts\render_qa.py" --deck "$OUT\deck_morph_anim.pptx" --out "$OUT
 ## 改造现有 Deck 与局部保真修改
 
 - **存量 PPTX 补角色与加动效**：无需走第 1–3 步，直接运行 `morph_first.py`（不传 `--inventory` 会自动调用 `retrofit/inventory.py` 补角色名并走 C-lite 链路）。
-- **retrofit 工具组（`scripts/retrofit/`）**：`inventory.py`（按相对几何补角色与单元）、`spec_fixups.py`（动效一致性修复）、`probe_motion.py`（真放映抓帧验证）、`photo_hunt.py`（多源配图检索，支持 `--manifest` 复用 Step 0 源图，显式传 `--raw "$OUT\photos_raw"`）。详见 `scripts/retrofit/README.md` 与 `references/motion-and-qa.md`。
+- **retrofit 工具组（`scripts/retrofit/`）**：`inventory.py`（按相对几何补角色与单元）、`spec_fixups.py`（动效一致性修复）、`probe_motion.py`（真放映抓帧验证）、`photo_hunt.py`（多源配图检索，`--provider wikimedia,local,unsplash,pexels,ai_image` 或 `auto`，支持 `--manifest` 复用 Step 0 源图，输出裁切联系表与 `credits.json`，显式传 `--raw "$OUT\photos_raw"`）。详见 `scripts/retrofit/README.md` 与 `references/motion-and-qa.md`。
 - **局部外科保真修改（Preserve-Edit）**：用户要求“只改几页、其余页面/母版/SmartArt/动画字节级原封不动”时使用 `patch_deck.py`：
 
 ```powershell

@@ -21,7 +21,9 @@
 
 ---
 
-## 2. 方案 B 核心防线与三路混合编排机制
+## 2. 方案 B 核心防线与三路混合编排机制（`template_hub.py` + `template_index.py` + `template_bind.py`）
+
+- **自动派生主题**：模板入库建索引时自动从 XML/渲染色板提取 WCAG 达标的 `theme.json`，供引擎页与品牌重映射复用。
 
 - **严禁位图模板（全链路五道硬拦截）**：彻底禁止整页位图/「位图色板」模板；`fetch`、`import`、`template_index.py`、`build_deck.py` 与 `local` 扫描五道关口均自动检测原生可编辑文本页占比（低于 30% 或为 0 直接报错拒绝并自动回滚清理）。
 - **人工看图选模门禁**：`search` 必出 `candidates_contact.jpg` 预览图，`fetch` 必须显式传 `--pick`，禁止静默盲选，也不要擅自跳过选模改用其他默认主题。
