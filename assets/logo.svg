@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Adaptive PPTX Deck">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#132238"/>
+      <stop offset="100%" stop-color="#1E3A5F"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F0B94E"/>
+      <stop offset="100%" stop-color="#D99A2B"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="24" fill="url(#bg)"/>
+  <!-- Morph progress rail -->
+  <rect x="18" y="26" width="4" height="76" rx="2" fill="#3B5C85"/>
+  <rect x="18" y="26" width="4" height="44" rx="2" fill="url(#gold)"/>
+  <!-- Slide card -->
+  <rect x="30" y="26" width="80" height="58" rx="8" fill="#F7F9FC"/>
+  <!-- Header kicker & title -->
+  <rect x="38" y="34" width="22" height="4" rx="2" fill="#D99A2B"/>
+  <rect x="38" y="42" width="46" height="6" rx="3" fill="#132238"/>
+  <!-- Mini bar chart (Engine native chart) -->
+  <rect x="38" y="64" width="8" height="12" rx="2" fill="#6B8DB5"/>
+  <rect x="49" y="57" width="8" height="19" rx="2" fill="#3B6EA5"/>
+  <rect x="60" y="52" width="8" height="24" rx="2" fill="#D99A2B"/>
+  <!-- Right accent SVG node block -->
+  <rect x="75" y="52" width="27" height="24" rx="5" fill="#E8EEF6" stroke="#3B6EA5" stroke-width="2"/>
+  <circle cx="84" cy="64" r="3.5" fill="#132238"/>
+  <circle cx="94" cy="60" r="2.5" fill="#D99A2B"/>
+  <line x1="87" y1="63" x2="92" y2="61" stroke="#3B6EA5" stroke-width="1.8" stroke-linecap="round"/>
+  <!-- Stacked slide indicator / morph trail -->
+  <rect x="38" y="90" width="64" height="6" rx="3" fill="#2D4E76"/>
+  <rect x="48" y="100" width="44" height="4" rx="2" fill="#D99A2B" opacity="0.85"/>
+</svg>

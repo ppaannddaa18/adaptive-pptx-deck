@@ -1,0 +1,16 @@
+{
+  "name": "adaptive-pptx-deck",
+  "displayName": "自适应 PPTX 生产线",
+  "version": "1.0.0",
+  "description": "制作、重做或改造 PowerPoint 演示文稿（PPT/PPTX），支持模板检索、三路编排、入场动效与严格校验。",
+  "author": {
+    "name": "ppaannddaa18",
+    "url": "https://github.com/ppaannddaa18"
+  },
+  "homepage": "https://github.com/ppaannddaa18/adaptive-pptx-deck",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ppaannddaa18/adaptive-pptx-deck.git"
+  },
+  "logo": "assets/logo.svg"
+}

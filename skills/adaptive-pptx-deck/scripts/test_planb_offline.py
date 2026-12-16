@@ -2569,10 +2569,16 @@ class PlanBOfflineTests(unittest.TestCase):
         prs_tp.slides.add_slide(prs_tp.slide_layouts[6])
         prs_tp.save(tp_pptx)
         self.assertEqual(template_probe.derive(tp_pptx)["schema"], 2)
-        for doc_rel in ("SKILL.md", os.path.join("references", "morph.md"), os.path.join("scripts", "retrofit", "README.md")):
+        for doc_rel in (
+            "SKILL.md",
+            os.path.join("references", "morph.md"),
+            os.path.join("references", "template-planb.md"),
+            os.path.join("references", "motion-and-qa.md"),
+            os.path.join("scripts", "retrofit", "README.md"),
+        ):
             with open(os.path.join(skill_root, doc_rel), "r", encoding="utf-8") as fh:
                 doc_txt = fh.read()
-            self.assertNotIn("C:\\Users\\Panda", doc_txt)
+            self.assertNotRegex(doc_txt, r"(?i)[A-Z]:\\Users\\[^\\\s\"'`<>]+")
         for prof_name in ("restrained.json", "energetic.json"):
             with open(os.path.join(skill_root, "assets", "motion", prof_name), "r", encoding="utf-8") as fh:
                 prof = json.load(fh)

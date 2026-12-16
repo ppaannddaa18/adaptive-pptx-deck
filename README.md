@@ -1,10 +1,10 @@
 # Adaptive PPTX Deck (`adaptive-pptx-deck`)
 
-> **中文简介**：一套面向 AI Agent 与工程化交付的**自适应 PowerPoint 演示文稿生产引擎（Agent Skill）**。采用「引擎（Engine）× 主题/模板（Theme / Template）× 简报（Brief）」三层解耦架构，支持从零生成、在线/本地可编辑模板三路混合编排（`template` / `engine` / `svg`）、任意页数自适应、原生可编辑图表与表格、受控 SVG → DrawingML 编译、Morph 贯穿式平滑转场 + 零点击整页同步入场动效，以及四态严格交付校验。
+> **中文简介**：一套面向 AI Agent 与工程化交付的**自适应 PowerPoint 演示文稿生产插件（Antigravity Plugin / Agent Skill）**。采用「引擎（Engine）× 主题/模板（Theme / Template）× 简报（Brief）」三层解耦架构，支持从零生成、在线/本地可编辑模板三路混合编排（`template` / `engine` / `svg`）、任意页数自适应、原生可编辑图表与表格、受控 SVG → DrawingML 编译、Morph 贯穿式平滑转场 + 零点击整页同步入场动效，以及四态严格交付校验。
 >
-> **English Summary**: An engineering-grade **Agent Skill** and Python pipeline for generating, retrofitting, and verifying **PowerPoint (`.pptx`)** presentations. Built on a decoupled **Engine / Theme / Brief** architecture with role-named shapes, it supports arbitrary slide counts, hybrid 3-way routing (`template` cloning, `engine` native editable charts/tables, and controlled `svg` → flat DrawingML compilation), **Morph-first (`p159:morph`)** transitions with zero-click `With Previous` choreography, a zero-dependency local Preview Studio, and strict 4-state (`PASS`/`FAIL`/`INCOMPLETE`/`EXEMPT`) quality auditing.
+> **English Summary**: An engineering-grade **Antigravity Plugin & Agent Skill** for generating, retrofitting, and verifying **PowerPoint (`.pptx`)** presentations. Built on a decoupled **Engine / Theme / Brief** architecture with role-named shapes, it supports arbitrary slide counts, hybrid 3-way routing (`template` cloning, `engine` native editable charts/tables, and controlled `svg` → flat DrawingML compilation), **Morph-first (`p159:morph`)** transitions with zero-click `With Previous` choreography, a zero-dependency local Preview Studio, and strict 4-state (`PASS`/`FAIL`/`INCOMPLETE`/`EXEMPT`) quality auditing.
 >
-> **Keywords**: `PowerPoint` · `PPTX` · `Agent Skill` · `python-pptx` · `Morph Transition` · `DrawingML` · `Native Charts` · `SVG-to-PPTX` · `Presentation Automation`
+> **Keywords**: `PowerPoint` · `PPTX` · `Antigravity Plugin` · `Agent Skill` · `python-pptx` · `Morph Transition` · `DrawingML` · `Native Charts` · `SVG-to-PPTX` · `Presentation Automation`
 
 ---
 
@@ -29,6 +29,37 @@
 
 ---
 
+## 安装与使用 / Installation
+
+> 自 `v1.0.0` 起，本仓库升级为标准 **Antigravity 插件目录结构**（`plugin.json` + `skills/adaptive-pptx-deck/`）。如需旧版平铺 Skill 目录结构，可检出历史标签 `v0.9-flat-skill`。
+
+### 方式 1：作为 Antigravity 插件安装（推荐）
+
+直接克隆到全局插件目录即可自动发现并启用：
+
+```powershell
+# Windows (PowerShell)
+git clone https://github.com/ppaannddaa18/adaptive-pptx-deck.git "$HOME\.gemini\config\plugins\adaptive-pptx-deck"
+```
+
+```bash
+# macOS / Linux
+git clone https://github.com/ppaannddaa18/adaptive-pptx-deck.git ~/.gemini/config/plugins/adaptive-pptx-deck
+```
+
+也可以先克隆到任意本地目录，再通过 CLI 安装与校验：
+
+```bash
+agy plugin validate https://github.com/ppaannddaa18/adaptive-pptx-deck --strict
+agy plugin install <本地克隆目录路径>
+```
+
+### 方式 2：作为独立 Agent Skill 使用
+
+若你的客户端只加载单个 Skill 目录（例如工作区 `.agents/skills/adaptive-pptx-deck`），复制本仓库下的 `skills/adaptive-pptx-deck/` 子目录即可。Agent 会自动读取 [`SKILL.md`](./skills/adaptive-pptx-deck/SKILL.md) 并按五步工作流协作。
+
+---
+
 ## 环境要求 / Prerequisites
 
 - **Python**: `3.9+`
@@ -46,7 +77,7 @@
 > 以下以 PowerShell 为例，建议将技能目录设为 `$SK`（只读），输出目录 `$OUT` 使用绝对路径：
 
 ```powershell
-$SK = "<path-to>\adaptive-pptx-deck"
+$SK = "$HOME\.gemini\config\plugins\adaptive-pptx-deck\skills\adaptive-pptx-deck"
 $OUT = "<absolute-workspace-path>\out"
 
 # 1. 环境体检（检查 Python 依赖、PowerPoint COM、字体与内置主题/母版）
@@ -103,66 +134,75 @@ python "$SK\scripts\test_planb_offline.py"
 
 ```text
 adaptive-pptx-deck/
-├── SKILL.md                      # Agent Skill 主指令与全链路操作规范
-├── README.md                     # 项目说明文档
-├── assets/                       # 示例简报、内置主题/母版、动效配置、图标与工作台前端
-│   ├── brief.sample.json         # 15 页经典示例简报
-│   ├── brief.hybrid_v2.sample.json # 原生图表/表格 + 矢量图标 + 受控 SVG 混合样稿
-│   ├── morph.sample.json         # 手写 Morph 计划模板
-│   ├── sample_arch.svg           # 受控 SVG 架构图示例
-│   ├── icons/tabler_paths.json   # 离线 Tabler 矢量图标库
-│   ├── motion/                   # choreography*.json / restrained.json / energetic.json
-│   ├── retrofit/                 # pages.sample.json / slots.sample.json
-│   ├── studio/index.html         # Preview Studio 前端界面
-│   ├── templates/                # 4 套内置母版 (.pptx)
-│   └── themes/                   # 4 套内置主题色板与字体定义 (.json)
-├── references/                   # 详细契约与排错文档
-│   ├── schemas.md                # brief / theme / profile / spec / morph 数据契约
-│   ├── svg-contract.md           # 受控 SVG → 原生 DrawingML 编译契约
-│   ├── morph.md                  # Morph 贯穿式平滑原理与排错表
-│   ├── qa-checklist.md           # 交付前逐条检查清单
-│   └── pitfalls.md               # 常见工程踩坑记录
-└── scripts/                      # 核心引擎、编译、动效、模板库与验收脚本
-    ├── guide.py                  # 新手引导与工作流状态机 (doctor/ingest/outline/demo/init/next)
-    ├── ingest_source.py          # Step 0 多格式源材料解析
-    ├── template_hub.py           # 模板库统一入口 (search/fetch/import/index/brand-check...)
-    ├── template_index.py         # 模板槽位自动识别与可编辑性校验
-    ├── template_bind.py          # 模板克隆与三路混合绑定
-    ├── template_probe.py         # 模板结构探测
-    ├── template_providers/       # 7 大在线可编辑源 + local 本地源适配器
-    ├── build_deck.py             # 简报编译主入口
-    ├── archetypes.py             # 17 种版式原型注册表与渲染实现
-    ├── deckkit.py / units.py / safeio.py / semantics.py / theme_lint.py
-    ├── native_chart_kit.py       # PowerPoint 原生可编辑图表生成
-    ├── chart_kit.py              # matplotlib 高清 PNG 图表回退
-    ├── icon_kit.py               # 离线 SVG 矢量图标渲染
-    ├── photo_kit.py              # 200dpi 配图裁切、调色与 scrim 蒙版
-    ├── svg_lint.py / svg_to_dml.py # 受控 SVG 静态门禁与 DrawingML 编译器
-    ├── preview_studio.py         # 本地交互式预览工作台服务
-    ├── patch_deck.py             # 存量 PPTX 局部保真修改 (Preserve-Edit)
-    ├── narration_sync.py         # 演讲备注配音与自动翻页 (Opt-in)
-    ├── morph_first.py            # Morph 优先总控流水线
-    ├── morph_plan.py / morph_apply.py / morph_audit.py / morph_probe.py
-    ├── motion_spec.py / motion_apply.py
-    ├── inspect_deck.py / render_qa.py / make_template.py
-    ├── test_planb_offline.py     # 方案 B 离线回归测试
-    └── retrofit/                 # 旧稿改造工具组 (inventory / spec_fixups / probe_motion / photo_hunt)
+├── plugin.json                               # Antigravity 插件元数据清单
+├── README.md                                 # 项目说明文档
+├── LICENSE                                   # MIT 开源许可
+├── assets/
+│   └── logo.svg                              # 插件图标
+├── .github/workflows/ci.yml                  # 离线回归测试 CI
+└── skills/
+    └── adaptive-pptx-deck/
+        ├── SKILL.md                          # Agent Skill 核心操作总纲（< 24KB 完整加载）
+        ├── assets/                           # 示例简报、内置主题/母版、动效配置、图标与工作台前端
+        │   ├── brief.sample.json             # 15 页经典示例简报
+        │   ├── brief.hybrid_v2.sample.json   # 原生图表/表格 + 矢量图标 + 受控 SVG 混合样稿
+        │   ├── morph.sample.json             # 手写 Morph 计划模板
+        │   ├── sample_arch.svg               # 受控 SVG 架构图示例
+        │   ├── icons/tabler_paths.json       # 离线 Tabler 矢量图标库
+        │   ├── motion/                       # choreography*.json / restrained.json / energetic.json
+        │   ├── retrofit/                     # pages.sample.json / slots.sample.json
+        │   ├── studio/index.html             # Preview Studio 前端界面
+        │   ├── templates/                    # 4 套内置母版 (.pptx)
+        │   └── themes/                       # 4 套内置主题色板与字体定义 (.json)
+        ├── references/                       # 详细契约、细则与排错文档
+        │   ├── template-planb.md             # 方案 B 模板中心、三路编排与建页细则
+        │   ├── motion-and-qa.md              # 动效开关表、拆步排错、四态退出码与旧稿清单
+        │   ├── schemas.md                    # brief / theme / profile / spec / morph 数据契约
+        │   ├── svg-contract.md               # 受控 SVG → 原生 DrawingML 编译契约
+        │   ├── morph.md                      # Morph 贯穿式平滑原理与排错表
+        │   ├── qa-checklist.md               # 交付前逐条检查清单
+        │   └── pitfalls.md                   # 常见工程踩坑记录
+        └── scripts/                          # 核心引擎、编译、动效、模板库与验收脚本
+            ├── guide.py                      # 新手引导与工作流状态机 (doctor/ingest/outline/demo/init/next)
+            ├── ingest_source.py              # Step 0 多格式源材料解析
+            ├── template_hub.py               # 模板库统一入口 (search/fetch/import/index/brand-check...)
+            ├── template_index.py             # 模板槽位自动识别与可编辑性校验
+            ├── template_bind.py              # 模板克隆与三路混合绑定
+            ├── template_probe.py             # 模板结构探测
+            ├── template_providers/           # 7 大在线可编辑源 + local 本地源适配器
+            ├── build_deck.py                 # 简报编译主入口
+            ├── archetypes.py                 # 17 种版式原型注册表与渲染实现
+            ├── deckkit.py / units.py / safeio.py / semantics.py / theme_lint.py / com_utils.py
+            ├── native_chart_kit.py           # PowerPoint 原生可编辑图表生成
+            ├── chart_kit.py                  # matplotlib 高清 PNG 图表回退
+            ├── icon_kit.py                   # 离线 SVG 矢量图标渲染
+            ├── photo_kit.py                  # 200dpi 配图裁切、调色与 scrim 蒙版
+            ├── svg_lint.py / svg_to_dml.py   # 受控 SVG 静态门禁与 DrawingML 编译器
+            ├── preview_studio.py             # 本地交互式预览工作台服务
+            ├── patch_deck.py                 # 存量 PPTX 局部保真修改 (Preserve-Edit)
+            ├── narration_sync.py             # 演讲备注配音与自动翻页 (Opt-in)
+            ├── morph_first.py                # Morph 优先总控流水线
+            ├── morph_plan.py / morph_apply.py / morph_audit.py / morph_probe.py
+            ├── motion_spec.py / motion_apply.py
+            ├── inspect_deck.py / render_qa.py / make_template.py
+            ├── test_planb_offline.py         # 方案 B 离线回归测试（26 项）
+            └── retrofit/                     # 旧稿改造工具组 (inventory / spec_fixups / probe_motion / photo_hunt)
 ```
-
----
-
-## 作为 Agent Skill 安装使用 / Using as an Agent Skill
-
-将本仓库克隆或复制到你的 Agent Skills 目录（例如 `~/.gemini/config/plugins/.../skills/adaptive-pptx-deck` 或工作区 `.agents/skills/adaptive-pptx-deck`），Agent 会自动读取 [`SKILL.md`](./SKILL.md) 并按五步工作流协作生成、改造与验收演示文稿。
 
 ---
 
 ## 延伸阅读 / References
 
-- [操作总纲 (`SKILL.md`)](./SKILL.md)
-- [输入契约 (`references/schemas.md`)](./references/schemas.md)
-- [受控 SVG 契约 (`references/svg-contract.md`)](./references/svg-contract.md)
-- [贯穿式 Morph 指南 (`references/morph.md`)](./references/morph.md)
-- [旧稿改造说明 (`scripts/retrofit/README.md`)](./scripts/retrofit/README.md)
-- [交付验收清单 (`references/qa-checklist.md`)](./references/qa-checklist.md)
-- [工程踩坑记录 (`references/pitfalls.md`)](./references/pitfalls.md)
+- [操作总纲 (`SKILL.md`)](./skills/adaptive-pptx-deck/SKILL.md)
+- [方案 B 模板中心与建页细则 (`references/template-planb.md`)](./skills/adaptive-pptx-deck/references/template-planb.md)
+- [动效编排、四态验收与旧稿清单 (`references/motion-and-qa.md`)](./skills/adaptive-pptx-deck/references/motion-and-qa.md)
+- [输入契约 (`references/schemas.md`)](./skills/adaptive-pptx-deck/references/schemas.md)
+- [受控 SVG 契约 (`references/svg-contract.md`)](./skills/adaptive-pptx-deck/references/svg-contract.md)
+- [贯穿式 Morph 指南 (`references/morph.md`)](./skills/adaptive-pptx-deck/references/morph.md)
+- [旧稿改造说明 (`scripts/retrofit/README.md`)](./skills/adaptive-pptx-deck/scripts/retrofit/README.md)
+- [交付验收清单 (`references/qa-checklist.md`)](./skills/adaptive-pptx-deck/references/qa-checklist.md)
+- [工程踩坑记录 (`references/pitfalls.md`)](./skills/adaptive-pptx-deck/references/pitfalls.md)
+
+## License
+
+[MIT](./LICENSE)
