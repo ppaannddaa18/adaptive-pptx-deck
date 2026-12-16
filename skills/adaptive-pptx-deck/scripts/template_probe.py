@@ -530,6 +530,10 @@ _CJK_FONT_ALIASES = {
 _KNOWN_CJK_FAMILIES = (
     "Noto Sans SC",
     "Noto Serif SC",
+    "Noto Sans CJK",
+    "Noto Serif CJK",
+    "WenQuanYi Zen Hei",
+    "WenQuanYi Micro Hei",
     "Microsoft YaHei",
     "SimHei",
     "SimSun",
@@ -580,7 +584,17 @@ def _pick_installed_cjk(preferred=None):
         if _is_cjk_family(mapped) and _matplotlib_has_font(mapped):
             return mapped
 
-    for fallback in ("Noto Sans SC", "Microsoft YaHei", "SimHei", "DengXian", "SimSun"):
+    for fallback in (
+        "Noto Sans SC",
+        "Microsoft YaHei",
+        "SimHei",
+        "DengXian",
+        "SimSun",
+        "Noto Sans CJK SC",
+        "Noto Sans CJK JP",
+        "WenQuanYi Zen Hei",
+        "WenQuanYi Micro Hei",
+    ):
         if _matplotlib_has_font(fallback):
             return fallback
 
