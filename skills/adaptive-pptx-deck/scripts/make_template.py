@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import copy
 import glob
+import io
 import json
 import os
 import sys
@@ -43,13 +44,13 @@ H_PT = 540.0
 
 
 def _load_theme(name_or_path: str) -> tuple[dict, str]:
-    if name_or_path.endswith(".json") and os.path.exists(name_or_path):
+    if name_or_path.endswith(".json") or os.sep in name_or_path or (os.altsep and os.altsep in name_or_path):
         path = os.path.abspath(name_or_path)
     else:
         path = os.path.join(THEME_DIR, f"{name_or_path}.json")
     if not os.path.exists(path):
         raise SystemExit(f"主题不存在：{path}")
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "r", encoding="utf-8-sig") as fh:
         return json.load(fh), path
 
 
@@ -231,9 +232,15 @@ def build_template(theme_name: str, out_path: str | None = None) -> str:
     out_abs = os.path.abspath(out_path)
     os.makedirs(os.path.dirname(out_abs), exist_ok=True)
 
+    ref_size = theme.get("reference_size")
+    if isinstance(ref_size, (list, tuple)) and len(ref_size) == 2:
+        w_pt, h_pt = float(ref_size[0]), float(ref_size[1])
+    else:
+        w_pt, h_pt = W_PT, H_PT
+
     prs = Presentation()
-    prs.slide_width = Pt(W_PT)
-    prs.slide_height = Pt(H_PT)
+    prs.slide_width = Pt(w_pt)
+    prs.slide_height = Pt(h_pt)
 
     _patch_theme_part(prs, theme)
     deckkit.set_slide_bg(prs.slide_master, theme["colors"]["bg"])
@@ -250,23 +257,18 @@ def build_template(theme_name: str, out_path: str | None = None) -> str:
         _copy_shapes_to_layout(tmp_slide, layout)
         _drop_slide(prs, tmp_slide)
 
-    stage = out_abs + ".stage.pptx"
-    try:
-        prs.save(stage)
-        with open(stage, "rb") as fh:
-            data = fh.read()
-    finally:
-        if os.path.exists(stage):
-            os.remove(stage)
-    safeio.commit_files({out_abs: data})
+    buf = io.BytesIO()
+    prs.save(buf)
+    data = buf.getvalue()
 
-    # 重新打开自检
-    verify_template(out_abs, theme)
+    # 先内存自检通过，再原子覆盖目标文件（遵守红线 1）
+    verify_template(io.BytesIO(data), theme)
+    safeio.commit_files({out_abs: data}, backup_suffix=None)
     return out_abs
 
 
-def verify_template(pptx_path: str, theme: dict) -> None:
-    prs = Presentation(pptx_path)
+def verify_template(pptx_source, theme: dict) -> None:
+    prs = Presentation(pptx_source)
     names = [l.name for l in prs.slide_layouts]
     if names != list(LAYOUT_NAMES):
         raise RuntimeError(f"母版版式名不匹配：期望 {list(LAYOUT_NAMES)}，实际 {names}")

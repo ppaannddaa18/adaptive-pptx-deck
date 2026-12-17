@@ -6,7 +6,7 @@
 - ``atomic_write_json``：单文件 JSON 原子写（同卷临时文件 + 读回校验 + ``os.replace``）；
 - ``commit_files``：多文件成组提交（暂存 → 校验 → 备份 → 逐个替换；失败整组回滚）。
 
-调用约定与各 CLI 的检查点见 ``adaptive-pptx-repair/REPAIR_CONTRACT.md`` §2、§3。
+调用约定见 ``references/pitfalls.md`` 与红线 1。
 本模块不打印进度，也不调用 ``sys.exit``：库函数只抛异常，退出码由各 CLI 决定。
 """
 
@@ -181,7 +181,15 @@ def _write_temp(target: str, data: bytes, *, tag: str = ".tmp") -> str:
     fd, temp_path = tempfile.mkstemp(
         prefix=os.path.basename(target) + ".", suffix=tag, dir=parent)
     try:
-        with os.fdopen(fd, "wb") as handle:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -268,7 +276,15 @@ def _copy_verified(source: str, destination: str) -> None:
         fd, temp_path = tempfile.mkstemp(
             prefix=os.path.basename(destination) + ".", suffix=".copy.tmp", dir=parent)
         try:
-            with os.fdopen(fd, "wb") as dest_handle:
+            try:
+                dest_handle = os.fdopen(fd, "wb")
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            with dest_handle:
                 for chunk in iter(lambda: source_handle.read(_CHUNK), b""):
                     source_digest.update(chunk)
                     dest_handle.write(chunk)
@@ -294,12 +310,17 @@ def _make_backup(target: str, suffix: str) -> str:
     """
     backup = target + suffix
     index = 0
-    target_digest: str | None = None
+    target_digest: bytes | None = None
     while True:
         candidate = backup if index == 0 else f"{backup}.{index}"
         if not os.path.exists(candidate):
             _copy_verified(target, candidate)
             return candidate
+        if os.path.isdir(candidate):
+            index += 1
+            if index > 999:
+                raise CommitError(f"备份顺延超过 999 个，请清理旧备份：{backup}.*")
+            continue
         if target_digest is None:
             target_digest = _digest_file(target)
         if _digest_file(candidate) == target_digest:
@@ -344,7 +365,7 @@ def atomic_write_json(path, data, *, backup_suffix: str | None = None) -> str | 
 # ---------------------------------------------------------------- 成组提交
 
 
-def commit_files(mapping: Mapping[object, object], backup_suffix: str = ".bak") -> list[str]:
+def commit_files(mapping: Mapping[object, object], backup_suffix: str | None = ".bak") -> list[str]:
     """把 ``mapping``（目标路径 → 内容）作为一组原子提交。
 
     内容类型见 :func:`_encode_payload`：``bytes`` 原样、``str`` UTF-8、
@@ -367,14 +388,21 @@ def commit_files(mapping: Mapping[object, object], backup_suffix: str = ".bak") 
     """
     if not isinstance(mapping, Mapping) or not mapping:
         raise CommitError("commit_files 需要非空的 {路径: 内容} 映射")
-    _validate_backup_suffix(backup_suffix)
+    if backup_suffix is not None:
+        _validate_backup_suffix(backup_suffix)
 
     items: list[dict] = []
     seen: list[str] = []
     for raw_target, payload in mapping.items():
         target = _as_path(raw_target)
         for previous in seen:
-            if same_path(previous, target):
+            try:
+                is_same = same_path(previous, target)
+            except OSError as exc:
+                raise PathConflictError(
+                    f"commit_files 无法确认目标是否同一文件：{previous} 与 {target}：{exc}"
+                ) from exc
+            if is_same:
                 raise PathConflictError(
                     f"commit_files 的目标重复：{previous} 与 {target} 指向同一文件")
         seen.append(target)
@@ -388,6 +416,20 @@ def commit_files(mapping: Mapping[object, object], backup_suffix: str = ".bak") 
             "committed": False,
         })
 
+    if backup_suffix is not None:
+        for item in items:
+            backup_path = item["path"] + backup_suffix
+            for other in items:
+                try:
+                    if same_path(backup_path, other["path"]):
+                        raise PathConflictError(
+                            f"commit_files 备份路径与另一提交目标冲突：{backup_path}"
+                        )
+                except OSError as exc:
+                    raise PathConflictError(
+                        f"commit_files 无法确认备份路径是否冲突：{backup_path}：{exc}"
+                    ) from exc
+
     temps: list[str] = []
     try:
         for item in items:
@@ -396,11 +438,16 @@ def commit_files(mapping: Mapping[object, object], backup_suffix: str = ".bak") 
             _verify_written(temp_path, item["data"], item["is_json"])
 
         backups: list[str] = []
-        for item in items:
-            if os.path.exists(item["path"]):
-                item["existed"] = True
-                item["backup"] = _make_backup(item["path"], backup_suffix)
-                backups.append(item["backup"])
+        if backup_suffix is not None:
+            for item in items:
+                if os.path.exists(item["path"]):
+                    item["existed"] = True
+                    item["backup"] = _make_backup(item["path"], backup_suffix)
+                    backups.append(item["backup"])
+        else:
+            for item in items:
+                if os.path.exists(item["path"]):
+                    item["existed"] = True
 
         for item, temp_path in zip(items, temps):
             _replace_with_retry(temp_path, item["path"])

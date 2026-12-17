@@ -11,7 +11,11 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
+
+_HEX6_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
+REQUIRED_V2_SECTIONS = ("colors", "fonts")
 
 SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 THEME_DIR = os.path.join(SKILL_ROOT, "assets", "themes")
@@ -36,8 +40,10 @@ def _channel(v: int) -> float:
 
 
 def luminance(hex_color: str) -> float:
-    h = str(hex_color).strip().lstrip("#")
-    if len(h) != 6:
+    if not isinstance(hex_color, str):
+        raise ValueError(f"非法颜色值：{hex_color!r}")
+    h = hex_color.strip().lstrip("#")
+    if not _HEX6_RE.match(h):
         raise ValueError(f"非法颜色值：{hex_color!r}")
     r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
     return 0.2126 * _channel(r) + 0.7152 * _channel(g) + 0.0722 * _channel(b)
@@ -50,9 +56,17 @@ def contrast_ratio(c1: str, c2: str) -> float:
 
 
 def lint_theme_dict(data: dict) -> tuple[bool, list[str]]:
-    colors = (data or {}).get("colors") or {}
+    if not isinstance(data, dict):
+        return False, [f"  [fail] 主题 JSON 顶层必须是对象（dict），得到 {type(data).__name__}"]
     msgs: list[str] = []
     ok = True
+    for key in REQUIRED_V2_SECTIONS:
+        if key in data and not isinstance(data.get(key), dict):
+            ok = False
+            msgs.append(f"  [fail] 主题字段 {key} 必须是对象（dict）")
+    colors = data.get("colors")
+    if not isinstance(colors, dict):
+        return False, msgs + ["  [fail] 缺少或非法的 colors 对象"]
 
     for fg, bg, minimum in CHECKS:
         if fg not in colors or bg not in colors:
@@ -93,16 +107,26 @@ def lint_theme(path: str) -> tuple[bool, list[str]]:
 
 
 def _resolve_targets(args) -> list[str]:
+    targets: list[str] = []
     if args.all:
-        return sorted(glob.glob(os.path.join(THEME_DIR, "*.json")))
-    targets = []
+        targets.extend(sorted(glob.glob(os.path.join(THEME_DIR, "*.json"))))
     if args.theme:
-        p = args.theme if args.theme.endswith(".json") and os.path.exists(args.theme) \
-            else os.path.join(THEME_DIR, f"{args.theme}.json")
+        raw = args.theme
+        if raw.endswith(".json") or os.sep in raw or (os.altsep and os.altsep in raw):
+            p = raw
+        else:
+            p = os.path.join(THEME_DIR, f"{raw}.json")
         targets.append(p)
     for item in args.paths:
         targets.append(item)
-    return targets
+    dedup: list[str] = []
+    seen: set[str] = set()
+    for p in targets:
+        k = os.path.normcase(os.path.abspath(p))
+        if k not in seen:
+            seen.add(k)
+            dedup.append(p)
+    return dedup
 
 
 def main(argv: list[str] | None = None) -> int:

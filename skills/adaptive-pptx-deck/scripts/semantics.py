@@ -54,6 +54,7 @@ CLASS_BY_ROLE_COMP = {
     ("s", "take"): "takeaway",
     ("q", "take"): "takeaway",
     ("b", "c"): "body",
+    ("b", "tag"): "body",
     ("b", "ph"): "subtitle",
     ("b", "tl"): "subtitle",
     ("r", "card"): "container",
@@ -68,6 +69,7 @@ CLASS_BY_ROLE_COMP = {
     ("q", "vs"): "marker",
     ("q", "node"): "marker",
     ("q", "icon"): "marker",
+    ("q", "pill"): "marker",
     ("d", "art"): "marker",
     ("l", "link"): "connector",
     ("l", "tl"): "connector",
@@ -96,30 +98,37 @@ COMPARE_ROW_COMPS = ("lab", "row", "ruler")
 COMPARE_COL_COMPS = ("col", "head", "accent")
 
 
+def _strip_morph_prefix(name: str) -> str:
+    return name.lstrip("!") if isinstance(name, str) else ""
+
+
 def role_of(name):
-    return name.split("_")[0] if "_" in name else name
+    stem = _strip_morph_prefix(name)
+    return stem.split("_")[0] if "_" in stem else stem
 
 
 def split_name(name):
     """返回 (comp, index, col)。col 在 compare 的 b_row{c}_{j} / k_ruler{c}_{j} 上有值。"""
-    m = re.fullmatch(r"b_row(\d+)_(\d+)", name)
+    stem = _strip_morph_prefix(name)
+    m = re.fullmatch(r"b_row(\d+)_(\d+)", stem)
     if m:
         return "row", int(m.group(2)), int(m.group(1))
-    m = re.fullmatch(r"k_ruler(\d+)_(\d+)", name)
+    m = re.fullmatch(r"k_ruler(\d+)_(\d+)", stem)
     if m:
         return "ruler", int(m.group(2)), int(m.group(1))
-    if name in ("c_fig_ph", "c_fig_ph_t"):
-        # 图的占位态与 c_fig 是同一个逻辑单元
-        return "fig", None, None
-    m_ph = re.fullmatch(r"c_(fig|svg|tbl)(\d+)?_ph(?:_t)?", name)
+    m_bg_ph = re.fullmatch(r"a_bg(\d+)?_ph\d*(?:_t)?", stem)
+    if m_bg_ph:
+        idx = int(m_bg_ph.group(1)) if m_bg_ph.group(1) else None
+        return "bg", idx, None
+    m_ph = re.fullmatch(r"c_(fig|svg|tbl)(\d+)?_ph\d*(?:_t)?", stem)
     if m_ph:
         idx = int(m_ph.group(2)) if m_ph.group(2) else None
         return m_ph.group(1), idx, None
-    m = re.fullmatch(r"([a-z])_([a-z]+)(\d+)?", name)
+    m = re.fullmatch(r"([a-z])_([a-z]+)(\d+)?", stem)
     if m:
         index = int(m.group(3)) if m.group(3) else None
         return m.group(2), index, None
-    return (name.split("_", 1)[1] if "_" in name else name), None, None
+    return (stem.split("_", 1)[1] if "_" in stem else stem), None, None
 
 
 def class_of(role, comp):

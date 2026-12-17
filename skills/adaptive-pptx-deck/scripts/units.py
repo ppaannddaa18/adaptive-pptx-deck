@@ -1,6 +1,6 @@
 """inventory 单位规范化：pt / in 几何统一为英寸，并给出无量纲面积比例。
 
-契约（详见 ``adaptive-pptx-repair/REPAIR_CONTRACT.md`` §1）：
+契约（详见 ``references/schemas.md``）：
 
 - inventory 顶层必须声明 ``geometryUnit``（``"pt"`` / ``"in"``）与 ``formatVersion``；
 - 页面积恒由 ``widthPt × heightPt``（点）换算为英寸²：
@@ -103,9 +103,16 @@ def resolve_geometry_unit(inventory: Mapping) -> tuple[str, str]:
     if declared is not None:
         return _normalize_unit(declared), "declared"
     version = inventory.get("formatVersion")
-    if version == FORMAT_VERSION:
-        raise UnitsError(
-            "formatVersion=2 的 inventory 必须显式声明 geometryUnit（'pt' 或 'in'）")
+    if version is not None:
+        if isinstance(version, bool) or not isinstance(version, int):
+            raise UnitsError(f"formatVersion 必须是整数，得到 {type(version).__name__}: {version!r}")
+        if version > FORMAT_VERSION:
+            raise UnitsError(
+                f"不支持的 formatVersion={version}（本模块最高支持 {FORMAT_VERSION}）；"
+                "请升级消费方，不要按旧规则解释新格式")
+        if version >= FORMAT_VERSION:
+            raise UnitsError(
+                f"formatVersion={version} 的 inventory 必须显式声明 geometryUnit（'pt' 或 'in'）")
     inferred = _producer_unit(inventory.get("producer"))
     if inferred is not None:
         return inferred, "producer"
@@ -210,13 +217,20 @@ def _resolve_page_size(
     for slide_index, slide in enumerate(slides):
         if not isinstance(slide, Mapping):
             raise UnitsError(f"slides[{slide_index}] 必须是 JSON 对象")
-        for shape_index, shape in enumerate(slide.get("shapes") or []):
+        raw_shapes = slide.get("shapes")
+        if raw_shapes is None:
+            raw_shapes = []
+        if not isinstance(raw_shapes, list):
+            raise UnitsError(f"slides[{slide_index}].shapes 必须是列表")
+        for shape_index, shape in enumerate(raw_shapes):
             where = f"slides[{slide_index}].shapes[{shape_index}]"
             _require_geometry(shape, where)
             x = to_inches(shape["x"], geometry_unit)
             y = to_inches(shape["y"], geometry_unit)
             width = to_inches(shape["w"], geometry_unit)
             height = to_inches(shape["h"], geometry_unit)
+            if width < 0 or height < 0:
+                raise UnitsError(f"{where} 宽高不能为负：w={shape['w']!r}, h={shape['h']!r}")
             right = max(right, x + width)
             bottom = max(bottom, y + height)
             found = True
@@ -289,7 +303,7 @@ def normalize_inventory(inventory: Mapping, *, allow_page_infer: bool = False) -
         "pageAreaIn2": round(page_area, 6),
         "slides": [],
     }
-    for passthrough in ("producer", "file", "widthPt", "heightPt"):
+    for passthrough in ("producer", "file", "widthPt", "heightPt", "warnings", "degraded", "hybridSummary"):
         if passthrough in inventory:
             normalized[passthrough] = inventory[passthrough]
 
@@ -339,6 +353,8 @@ def normalize_inventory(inventory: Mapping, *, allow_page_infer: bool = False) -
                 area_source = "declared"
 
             item = dict(shape)
+            if "geometryUnit" in item:
+                item["geometryUnit"] = "in"
             item.update({
                 "x": round(x_in, 6),
                 "y": round(y_in, 6),
