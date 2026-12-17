@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 from lxml import etree
 from pptx.dml.color import RGBColor
 from pptx.enum.dml import MSO_LINE_DASH_STYLE
@@ -13,6 +15,11 @@ from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
 from pptx.oxml.ns import qn
 from pptx.util import Emu, Pt
+
+_DECKKIT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECKKIT_DIR not in sys.path:
+    sys.path.insert(0, _DECKKIT_DIR)
+import ooxml_utils  # noqa: E402
 
 
 # ---------------------------------------------------------------- basics
@@ -22,9 +29,9 @@ def pt(value):
     return Emu(int(round(float(value) * 12700)))
 
 
-def rgb(value):
-    """'2FD8C4' / '#2fd8c4' -> RGBColor."""
-    return RGBColor.from_string(str(value).lstrip("#").upper())
+def rgb(value, fallback="000000"):
+    """'2FD8C4' / '#2fd8c4' / '#FFF' -> RGBColor（支持 3 位展开与安全校验）。"""
+    return RGBColor.from_string(ooxml_utils.normalize_hex(value, fallback=fallback))
 
 
 ALIGN = {
@@ -82,15 +89,7 @@ def set_run_font(run, *, latin, cjk, size, color, bold=False, italic=False, trac
     if tracking:
         rpr.set("spc", str(int(round(float(tracking) * 100))))
 
-    ea = rpr.find(qn("a:ea"))
-    if ea is None:
-        ea = etree.Element(qn("a:ea"))
-        latin_el = rpr.find(qn("a:latin"))
-        if latin_el is not None:
-            latin_el.addnext(ea)
-        else:
-            rpr.append(ea)
-    ea.set("typeface", cjk)
+    ooxml_utils.set_rpr_ea_ordered(rpr, cjk)
 
 
 def text_units(text, size):
@@ -113,7 +112,7 @@ def _para_plain_text(item):
     return str(item)
 
 
-def estimate_height(paras, size, box_w, line_spacing=1.2, space_after=4):
+def estimate_height(paras, size, box_w, line_spacing=1.2, space_after=4, *, base_bold=False, base_tracking=0.0):
     total = 0.0
     for item in paras:
         text = _para_plain_text(item)
@@ -121,18 +120,63 @@ def estimate_height(paras, size, box_w, line_spacing=1.2, space_after=4):
         eff_w = max(1.0, box_w - indent)
         eff_ls = (item.line_spacing if (isinstance(item, Para) and item.line_spacing) else line_spacing)
         eff_sa = (item.space_after if (isinstance(item, Para) and item.space_after is not None) else space_after)
+        eff_sz = float(size)
+        is_bold = bool(base_bold)
+        eff_trk = float(base_tracking or 0.0)
+        if isinstance(item, Para):
+            if item.size is not None:
+                eff_sz = max(eff_sz, float(item.size))
+            if item.bold is not None:
+                is_bold = bool(item.bold)
+            if item.tracking is not None:
+                eff_trk = float(item.tracking)
+            if item.runs:
+                for seg in item.runs:
+                    if isinstance(seg, dict):
+                        if seg.get("size") is not None:
+                            eff_sz = max(eff_sz, float(seg["size"]))
+                        if seg.get("bold"):
+                            is_bold = True
+                        if seg.get("tracking") is not None:
+                            eff_trk = max(eff_trk, float(seg["tracking"]))
+        bold_factor = 1.08 if is_bold else 1.0
         parts = (text or " ").split("\n")
-        lines = sum(max(1, math.ceil(text_units(part, size) / eff_w)) for part in parts)
+        lines = 0
+        for part in parts:
+            part_w = text_units(part, eff_sz) * bold_factor + max(0, len(part) - 1) * max(0.0, eff_trk)
+            lines += max(1, math.ceil(part_w / eff_w))
         # PowerPoint 的中文行高约是字号的 1.35–1.45 倍，这里留 15% 余量避免溢出
-        total += lines * size * eff_ls * 1.15 + eff_sa
+        total += lines * eff_sz * eff_ls * 1.15 + eff_sa
     return total
 
 
-def fit_size(paras, box_w, box_h, size, min_size=6.0, line_spacing=1.2, space_after=4):
+def fit_size(paras, box_w, box_h, size, min_size=6.0, line_spacing=1.2, space_after=4, *, base_bold=False, base_tracking=0.0):
     """按框大小回退字号，保证长短内容都能放下。"""
-    size = float(size)
+    orig = float(size)
+    size = orig
     while size > min_size:
-        if estimate_height(paras, size, box_w, line_spacing, space_after) <= box_h:
+        ratio = (size / orig) if orig > 0 else 1.0
+        scaled_paras = []
+        for item in paras:
+            if isinstance(item, Para) and (item.size is not None or item.runs):
+                cloned = Para(
+                    item.text,
+                    runs=[
+                        {**r, "size": max(min_size, float(r["size"]) * ratio)} if isinstance(r, dict) and r.get("size") is not None else r
+                        for r in item.runs
+                    ] if item.runs else None,
+                    size=(max(min_size, float(item.size) * ratio) if item.size is not None else None),
+                    bold=item.bold,
+                    line_spacing=item.line_spacing,
+                    space_after=item.space_after,
+                    bullet=item.bullet,
+                    tracking=item.tracking,
+                )
+                scaled_paras.append(cloned)
+            else:
+                scaled_paras.append(item)
+        if estimate_height(scaled_paras, size, box_w, line_spacing, space_after,
+                           base_bold=base_bold, base_tracking=base_tracking) <= box_h:
             return round(size, 1)
         size -= 0.5
     return round(min_size, 1)
@@ -172,17 +216,25 @@ class Para:
 
 
 def _as_paras(paras):
+    if paras is None:
+        return [Para("")]
     if isinstance(paras, (str, Para)):
         paras = [paras]
+    elif isinstance(paras, dict):
+        paras = [paras]
+    elif not isinstance(paras, (list, tuple)):
+        paras = [str(paras)]
     out = []
     for item in paras:
-        if isinstance(item, Para):
+        if item is None:
+            out.append(Para(""))
+        elif isinstance(item, Para):
             out.append(item)
         elif isinstance(item, dict):
             out.append(Para(**item))
         else:
             out.append(Para(str(item)))
-    return out
+    return out or [Para("")]
 
 
 def _set_bullet(paragraph, char="·", indent_pt=11):
@@ -237,7 +289,8 @@ def add_text(
     min_sz = float(theme["type_scale"].get("min", 6.0))
     if fit:
         base_size = fit_size(para_list, inner_w, inner_h, base_size, min_sz,
-                             line_spacing, space_after)
+                             line_spacing, space_after,
+                             base_bold=bool(bold), base_tracking=float(tracking or 0.0))
     shrink_ratio = (base_size / orig_size) if (fit and orig_size > 0 and base_size < orig_size) else 1.0
 
     token = _overflowing_token(para_list, base_size, inner_w)
@@ -280,7 +333,8 @@ def add_text(
             }]
         for seg in runs:
             run = p.add_run()
-            run.text = seg.get("text", "")
+            raw_t = seg.get("text", "")
+            run.text = "" if raw_t is None else str(raw_t)
             seg_raw_sz = seg.get("size")
             if seg_raw_sz is not None:
                 eff_sz = max(min_sz, round(float(seg_raw_sz) * shrink_ratio, 1))
@@ -305,19 +359,29 @@ def add_text(
 
 # ---------------------------------------------------------------- shapes
 
-def _apply_gradient(shp, gradient):
-    """给形状填充线性渐变：gradient={"angle": deg, "stops": [(pos, color[, alpha]), ...]}。"""
+def _apply_gradient(shp, gradient, *, opacity=1.0):
+    """给形状填充线性渐变（顺时针 OOXML 角度约定：0°=左→右，90°=上→下）：
+    gradient={"angle": deg, "stops": [(pos, color[, alpha]), ...]}。
+    """
     shp.fill.gradient()
-    shp.fill.gradient_angle = float(gradient.get("angle", 0.0))
+    grad_fill = shp.fill._xPr.find(qn("a:gradFill"))
+    if grad_fill is None:
+        return
+    ang_deg = float(gradient.get("angle", 0.0)) % 360.0
+    lin = grad_fill.find(qn("a:lin"))
+    if lin is None:
+        lin = etree.SubElement(grad_fill, qn("a:lin"))
+    lin.set("ang", str(int(round(ang_deg * 60000))))
+    lin.set("scaled", "1")
     stops = gradient.get("stops") or []
     if not stops:
         return
-    grad_fill = shp.fill._xPr.find(qn("a:gradFill"))
-    gs_lst = grad_fill.find(qn("a:gsLst")) if grad_fill is not None else None
+    gs_lst = grad_fill.find(qn("a:gsLst"))
     if gs_lst is None:
         return
     for child in list(gs_lst):
         gs_lst.remove(child)
+    eff_op = max(0.0, min(1.0, float(opacity if opacity is not None else 1.0)))
     for stop in stops:
         if len(stop) == 2:
             pos, col = stop
@@ -327,8 +391,8 @@ def _apply_gradient(shp, gradient):
         gs = etree.SubElement(gs_lst, qn("a:gs"))
         gs.set("pos", str(int(round(max(0.0, min(1.0, float(pos))) * 100000))))
         srgb = etree.SubElement(gs, qn("a:srgbClr"))
-        srgb.set("val", str(col).lstrip("#").upper())
-        _alpha(srgb, alpha)
+        srgb.set("val", ooxml_utils.normalize_hex(col, fallback="000000"))
+        _alpha(srgb, float(alpha) * eff_op)
 
 
 def _apply_shadow(shp, shadow, theme):
@@ -345,7 +409,7 @@ def _apply_shadow(shp, shadow, theme):
     dist_pt = float(shadow.get("dist_pt", 4))
     dir_deg = float(shadow.get("dir_deg", 90))
     alpha = float(shadow.get("alpha", 0.14))
-    col = str(shadow.get("color") or theme.get("colors", {}).get("shadow", "000000")).lstrip("#").upper()
+    col = ooxml_utils.normalize_hex(shadow.get("color") or theme.get("colors", {}).get("shadow", "000000"), fallback="000000")
     shdw = etree.SubElement(eff, qn("a:outerShdw"))
     shdw.set("blurRad", str(int(round(blur_pt * 12700))))
     shdw.set("dist", str(int(round(dist_pt * 12700))))
@@ -388,7 +452,7 @@ def add_rect(
             pass
 
     if gradient:
-        _apply_gradient(shp, gradient)
+        _apply_gradient(shp, gradient, opacity=opacity)
     elif fill:
         shp.fill.solid()
         shp.fill.fore_color.rgb = rgb(fill)
@@ -448,7 +512,20 @@ def add_picture_cover(slide, path, box, *, name=None, focus=(0.5, 0.5)):
         return pic
     img_ratio = iw / ih
     box_ratio = w / h
-    fx, fy = focus
+    if isinstance(focus, (list, tuple)) and len(focus) == 2:
+        raw_fx, raw_fy = focus
+    else:
+        raw_fx, raw_fy = 0.5, 0.5
+    try:
+        fx, fy = float(raw_fx), float(raw_fy)
+    except (TypeError, ValueError):
+        fx, fy = 0.5, 0.5
+    if not math.isfinite(fx):
+        fx = 0.5
+    if not math.isfinite(fy):
+        fy = 0.5
+    fx = min(1.0, max(0.0, fx))
+    fy = min(1.0, max(0.0, fy))
     if img_ratio > box_ratio:
         excess = 1.0 - box_ratio / img_ratio
         pic.crop_left = excess * fx
@@ -627,7 +704,7 @@ def _set_cell_border(cell, side, color_hex=None, width_pt=0.6):
     ln.set("cmpd", "sng")
     sf = etree.SubElement(ln, qn("a:solidFill"))
     clr = etree.SubElement(sf, qn("a:srgbClr"))
-    clr.set("val", str(color_hex).lstrip("#").upper())
+    clr.set("val", ooxml_utils.normalize_hex(color_hex, fallback="DDD7CD"))
 
 
 def _set_cell_fill(cell, color_hex=None):
@@ -641,7 +718,7 @@ def _set_cell_fill(cell, color_hex=None):
         return
     sf = etree.SubElement(tc_pr, qn("a:solidFill"))
     clr = etree.SubElement(sf, qn("a:srgbClr"))
-    clr.set("val", str(color_hex).lstrip("#").upper())
+    clr.set("val", ooxml_utils.normalize_hex(color_hex, fallback="FFFFFF"))
 
 
 def add_table(
@@ -685,26 +762,20 @@ def add_table(
         if style_id is not None:
             tbl_pr.remove(style_id)
 
-    # 列宽分配
-    if col_widths and len(col_widths) == n_cols:
-        total_w = sum(max(0.01, float(v)) for v in col_widths)
-        norm_w = [max(0.01, float(v)) / total_w for v in col_widths]
-    else:
+    # 列宽分配（容错非数值 col_widths）
+    norm_w = None
+    if isinstance(col_widths, (list, tuple)) and len(col_widths) == n_cols:
+        try:
+            vals = [max(0.01, float(v)) for v in col_widths]
+            if all(math.isfinite(v) for v in vals):
+                total_w = sum(vals)
+                norm_w = [v / total_w for v in vals]
+        except (TypeError, ValueError):
+            norm_w = None
+    if norm_w is None:
         norm_w = [1.0 / n_cols] * n_cols
     for c_idx, frac in enumerate(norm_w):
         tbl.columns[c_idx].width = pt(w * frac)
-
-    # 行高分配（表头略紧凑，数据行均分）
-    if has_header and len(rows) > 0:
-        hdr_h = min(max(26.0 * scale, h * 0.16), h * 0.28)
-        body_h = (h - hdr_h) / len(rows)
-        tbl.rows[0].height = pt(hdr_h)
-        for r_i in range(len(rows)):
-            tbl.rows[r_i + 1].height = pt(body_h)
-    else:
-        each_h = h / total_rows
-        for r_i in range(total_rows):
-            tbl.rows[r_i].height = pt(each_h)
 
     c = theme["colors"]
     fonts = theme["fonts"]
@@ -713,7 +784,10 @@ def add_table(
     head_latin = fonts.get("head_latin") or latin
     head_cjk = fonts.get("head_cjk") or cjk
 
-    hdr_bg = str(header_fill or c.get("block") or c.get("accent") or "141414").lstrip("#")
+    raw_hdr_bg = header_fill if header_fill else (c.get("block") or c.get("accent") or "141414")
+    if isinstance(raw_hdr_bg, str) and raw_hdr_bg in c:
+        raw_hdr_bg = c[raw_hdr_bg]
+    hdr_bg = ooxml_utils.normalize_hex(raw_hdr_bg, fallback=ooxml_utils.normalize_hex(c.get("block") or "141414", fallback="141414"))
     hdr_fg = contrast_fg(hdr_bg, theme)
     panel_bg = c.get("panel", "FFFFFF")
     zebra_bg = c.get("panel_hi", panel_bg)
@@ -756,25 +830,45 @@ def add_table(
     pad_x = max(5.0, round(8.0 * scale, 1))
     pad_y = max(3.0, round(4.5 * scale, 1))
 
+    all_grid = ([headers] if has_header else []) + list(rows)
+    col_inner_ws = [max(24.0, w * frac - 2.0 * pad_x) for frac in norm_w]
+
+    def _row_est_heights(fs_pt: float) -> list[float]:
+        out_hs = []
+        for r_vals in all_grid:
+            max_lines = 1
+            for c_idx in range(n_cols):
+                cell_txt = "" if c_idx >= len(r_vals) or r_vals[c_idx] is None else str(r_vals[c_idx])
+                parts = (cell_txt or " ").split("\n")
+                ln_cnt = sum(max(1, math.ceil(text_units(p_str, fs_pt) / col_inner_ws[c_idx])) for p_str in parts)
+                if ln_cnt > max_lines:
+                    max_lines = ln_cnt
+            out_hs.append(max_lines * fs_pt * 1.32 + 2.0 * pad_y)
+        return out_hs
+
     # 基于真实列宽估算中文折行总高度，防止长单元格在 PowerPoint 中撑高溢出底部结论带
     if font_size is None:
-        all_grid = ([headers] if has_header else []) + list(rows)
-        col_inner_ws = [max(24.0, w * frac - 2.0 * pad_x) for frac in norm_w]
         while base_fs > min_fs:
-            est_total_h = 0.0
-            for r_vals in all_grid:
-                max_lines = 1
-                for c_idx in range(n_cols):
-                    cell_txt = "" if c_idx >= len(r_vals) or r_vals[c_idx] is None else str(r_vals[c_idx])
-                    parts = (cell_txt or " ").split("\n")
-                    ln_cnt = sum(max(1, math.ceil(text_units(p_str, base_fs) / col_inner_ws[c_idx])) for p_str in parts)
-                    if ln_cnt > max_lines:
-                        max_lines = ln_cnt
-                est_total_h += max_lines * base_fs * 1.32 + 2.0 * pad_y
-            if est_total_h <= h * 1.04:
+            if sum(_row_est_heights(base_fs)) <= h * 1.02:
                 break
             base_fs = round(max(min_fs, base_fs - 0.5), 1)
     hdr_fs = round(min(base_fs * 1.04, theme["type_scale"].get("h", 14.0) * scale), 1)
+
+    # 按各行估算折行高度加权分配行高，避免 1 行窄行和 4 行高行均分导致底部溢出
+    est_rows = _row_est_heights(base_fs)
+    if has_header and len(rows) > 0:
+        hdr_est = max(24.0 * scale, est_rows[0])
+        hdr_h = min(max(hdr_est, h * 0.14), h * 0.30)
+        rem_h = max(12.0, h - hdr_h)
+        body_ests = est_rows[1:]
+        sum_b = sum(body_ests) or float(len(body_ests))
+        tbl.rows[0].height = pt(hdr_h)
+        for r_i, b_est in enumerate(body_ests):
+            tbl.rows[r_i + 1].height = pt(rem_h * (b_est / sum_b))
+    else:
+        sum_all = sum(est_rows) or float(total_rows)
+        for r_i, r_est in enumerate(est_rows):
+            tbl.rows[r_i].height = pt(h * (r_est / sum_all))
 
     def _fill_cell(cell, text_val, *, bg_hex, fg_hex, size_pt, bold, align_key, is_head, top_b=None, bot_b=None, bot_w=0.6):
         # 严格遵守 OOXML <a:tcPr> 子元素顺序：lnL → lnR → lnT → lnB → fill，

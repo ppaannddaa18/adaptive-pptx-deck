@@ -28,6 +28,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import ooxml_utils  # noqa: E402
 import safeio  # noqa: E402  （本目录已在 sys.path 内）
 
 DPI = 200
@@ -91,35 +92,68 @@ def cover(img, tw, th, focus=(0.5, 0.5)):
     fx = min(1.0, max(0.0, fx))
     fy = min(1.0, max(0.0, fy))
     if ir > tr:
-        new_w = int(round(img.height * tr))
-        left = int(round((img.width - new_w) * fx))
-        img = img.crop((left, 0, left + new_w, img.height))
+        new_w = max(1, min(img.width, int(round(img.height * tr))))
+        left = max(0, min(img.width - new_w, int(round((img.width - new_w) * fx))))
+        cropped = img.crop((left, 0, left + new_w, img.height))
+        resized = cropped.resize((tw, th), Image.LANCZOS)
+        cropped.close()
+        return resized
     elif ir < tr:
-        new_h = int(round(img.width / tr))
-        top = int(round((img.height - new_h) * fy))
-        img = img.crop((0, top, img.width, top + new_h))
+        new_h = max(1, min(img.height, int(round(img.width / tr))))
+        top = max(0, min(img.height - new_h, int(round((img.height - new_h) * fy))))
+        cropped = img.crop((0, top, img.width, top + new_h))
+        resized = cropped.resize((tw, th), Image.LANCZOS)
+        cropped.close()
+        return resized
     return img.resize((tw, th), Image.LANCZOS)
+
+
+def _safe_float(val, default):
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return num if np.isfinite(num) else default
 
 
 def grade(img, spec):
     """调色：亮度、饱和、对比，再叠一层主题色，用于统一不同来源的照片。"""
-    if not spec:
+    if not isinstance(spec, dict) or not spec:
         return img
-    b = float(spec.get("brightness", 1.0))
-    s = float(spec.get("saturation", 1.0))
-    c = float(spec.get("contrast", 1.0))
+    b = _safe_float(spec.get("brightness"), 1.0)
+    s = _safe_float(spec.get("saturation"), 1.0)
+    c = _safe_float(spec.get("contrast"), 1.0)
+    cur = img
     if b != 1.0:
-        img = ImageEnhance.Brightness(img).enhance(b)
+        nxt = ImageEnhance.Brightness(cur).enhance(b)
+        if cur is not img:
+            cur.close()
+        cur = nxt
     if s != 1.0:
-        img = ImageEnhance.Color(img).enhance(s)
+        nxt = ImageEnhance.Color(cur).enhance(s)
+        if cur is not img:
+            cur.close()
+        cur = nxt
     if c != 1.0:
-        img = ImageEnhance.Contrast(img).enhance(c)
+        nxt = ImageEnhance.Contrast(cur).enhance(c)
+        if cur is not img:
+            cur.close()
+        cur = nxt
     tint = spec.get("tint")
-    strength = float(spec.get("tint_strength", 0.0))
+    strength = _safe_float(spec.get("tint_strength"), 0.0)
     if tint and strength > 0:
-        overlay = Image.new("RGB", img.size, "#" + str(tint).lstrip("#"))
-        img = Image.blend(img, overlay, max(0.0, min(1.0, strength)))
-    return img
+        tint_hex = "#" + ooxml_utils.normalize_hex(tint, fallback="000000")
+        overlay = Image.new("RGB", cur.size, tint_hex)
+        try:
+            nxt = Image.blend(cur, overlay, max(0.0, min(1.0, strength)))
+        finally:
+            overlay.close()
+        if cur is not img:
+            cur.close()
+        cur = nxt
+    return cur
 
 
 def _alpha_mask(width, height, mode, strength):
@@ -155,7 +189,7 @@ def scrim(img, spec, theme, *, warn=None, material="-"):
 
     ``warn`` 与 :func:`prepare` 使用同一回调；直接调用时仍发 ``RuntimeWarning``。
     """
-    if not spec:
+    if not isinstance(spec, dict) or not spec:
         return img
     theme_scrim = theme.get("scrim") or {}
     mode = spec.get("mode") or theme_scrim.get("mode", "bottom")
@@ -180,13 +214,18 @@ def scrim(img, spec, theme, *, warn=None, material="-"):
         mode = fallback
     if mode == "none":
         return img
-    strength = spec.get("strength", theme_scrim.get("strength", 0.9))
+    strength = _safe_float(spec.get("strength", theme_scrim.get("strength", 0.9)), 0.9)
     mask = _alpha_mask(img.width, img.height, mode, strength)
     if mask is None:
         return img
-    color = spec.get("color") or theme["colors"]["bg"]
-    overlay = Image.new("RGB", img.size, "#" + str(color).lstrip("#"))
-    return Image.composite(overlay, img, mask)
+    bg_fb = ooxml_utils.normalize_hex((theme.get("colors") or {}).get("bg", "000000"), fallback="000000")
+    color_hex = "#" + ooxml_utils.normalize_hex(spec.get("color") or bg_fb, fallback=bg_fb)
+    overlay = Image.new("RGB", img.size, color_hex)
+    try:
+        return Image.composite(overlay, img, mask)
+    finally:
+        overlay.close()
+        mask.close()
 
 
 def _overlay_stops(mode, flip=False):
@@ -217,8 +256,12 @@ def _apply_baked_overlay(img, bg_hex, overlay_mode, flip=False):
     else:
         alpha_2d = np.repeat((ramp[None, :] * 255.0).astype(np.uint8), h, axis=0)
     mask = Image.fromarray(alpha_2d, mode="L")
-    overlay = Image.new("RGB", img.size, "#" + str(bg_hex).lstrip("#"))
-    return Image.composite(overlay, img, mask)
+    overlay = Image.new("RGB", img.size, "#" + ooxml_utils.normalize_hex(bg_hex, fallback="000000"))
+    try:
+        return Image.composite(overlay, img, mask)
+    finally:
+        overlay.close()
+        mask.close()
 
 
 def prepare_native_bg(src, width_pt, height_pt, spec, theme, outdir, *,
@@ -321,24 +364,42 @@ def _prepare_impl(src, width_pt, height_pt, spec, theme, outdir, *,
         _report(warn, "PHOTO_DECODE", f"图片解码失败：{exc}", src, "placeholder")
         return None
 
-    photo_spec = spec or {}
-    if img.mode in ("RGBA", "LA", "P"):
-        img = img.convert("RGBA")
-        background = Image.new("RGBA", img.size, "#" + str(theme["colors"]["bg"]).lstrip("#"))
-        img = Image.alpha_composite(background, img).convert("RGB")
-    else:
-        img = img.convert("RGB")
-    img = cover(img, width_px, height_px, photo_spec.get("focus", (0.5, 0.5)))
-    img = grade(img, photo_spec.get("grade"))
-    # C2：只有图片自己声明的 scrim 才决定是否压暗；未声明 / null / 空对象都不
-    # 自动套用主题默认 scrim。显式 {"mode": "none"} 同样关闭；一旦启用，省略的
-    # mode/strength/color 参数继续取主题默认值（见 scrim()）。
-    scrim_spec = photo_spec.get("scrim") if "scrim" in photo_spec else None
-    img = scrim(img, scrim_spec, theme, warn=warn, material=src)
-    if post_fn is not None:
-        img = post_fn(img)
-    # 先在内存里完成单次 JPEG 编码，再交给提交层原子落盘：避免二次 JPEG 压缩劣化与半截缓存。
-    buffer = io.BytesIO()
-    img.save(buffer, "JPEG", quality=92, optimize=True)
+    photo_spec = spec if isinstance(spec, dict) else {}
+
+    def _step(cur_img, nxt_img):
+        if nxt_img is not cur_img:
+            cur_img.close()
+        return nxt_img
+
+    try:
+        if img.mode in ("RGBA", "LA", "P"):
+            img = _step(img, img.convert("RGBA"))
+            bg_hex = "#" + ooxml_utils.normalize_hex((theme.get("colors") or {}).get("bg", "FFFFFF"), fallback="FFFFFF")
+            background = Image.new("RGBA", img.size, bg_hex)
+            try:
+                comp = Image.alpha_composite(background, img)
+                try:
+                    rgb_img = comp.convert("RGB")
+                finally:
+                    comp.close()
+                img = _step(img, rgb_img)
+            finally:
+                background.close()
+        else:
+            img = _step(img, img.convert("RGB"))
+        img = _step(img, cover(img, width_px, height_px, photo_spec.get("focus", (0.5, 0.5))))
+        img = _step(img, grade(img, photo_spec.get("grade")))
+        # C2：只有图片自己声明的 scrim 才决定是否压暗；未声明 / null / 空对象都不
+        # 自动套用主题默认 scrim。显式 {"mode": "none"} 同样关闭；一旦启用，省略的
+        # mode/strength/color 参数继续取主题默认值（见 scrim()）。
+        scrim_spec = photo_spec.get("scrim") if "scrim" in photo_spec else None
+        img = _step(img, scrim(img, scrim_spec, theme, warn=warn, material=src))
+        if post_fn is not None:
+            img = _step(img, post_fn(img))
+        # 先在内存里完成单次 JPEG 编码，再交给提交层原子落盘：避免二次 JPEG 压缩劣化与半截缓存。
+        buffer = io.BytesIO()
+        img.save(buffer, "JPEG", quality=92, optimize=True)
+    finally:
+        img.close()
     safeio.commit_files({out: buffer.getvalue()}, backup_suffix=".pre-photo")
     return out

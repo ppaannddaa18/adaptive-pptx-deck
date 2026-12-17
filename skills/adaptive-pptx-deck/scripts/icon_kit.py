@@ -66,8 +66,11 @@ def resolve_icon_name(name: str) -> str | None:
         if k in raw:
             return target
     if len(low) >= 3:
+        # 按连字符词边界匹配，防止 "block"→"lock"、"startup"→"star" 等短键子串误命中
+        low_tokens = set(t for t in low.split("-") if t)
         for k in icons:
-            if len(k) >= 3 and (low in k or k in low):
+            k_tokens = set(t for t in k.split("-") if t)
+            if low in k_tokens or k in low_tokens:
                 return k
     return None
 
@@ -96,7 +99,7 @@ def add_icon(
     if not paths:
         return None
     vb = float(db.get("viewBox", 24))
-    stroke_col = str(color or (theme.get("colors") or {}).get("accent") or "1F1F1F").lstrip("#")
+    stroke_col = str(color or ((theme or {}).get("colors") or {}).get("accent") or "1F1F1F").lstrip("#")
     return svg_to_dml.add_custom_paths_shape(
         slide,
         box,

@@ -41,6 +41,7 @@ if _HERE not in sys.path:
 import archetypes  # noqa: E402
 import build_deck  # noqa: E402
 import deckkit  # noqa: E402
+import ooxml_utils  # noqa: E402
 import safeio  # noqa: E402
 
 PT_EMU = 12700.0
@@ -144,14 +145,17 @@ def _remove_timing_for_spids(slide_el, spids: set[int]) -> int:
                 if local in ("audio", "video", "cond"):
                     break
             elif local == "par":
-                # 若当前 par 里只有本 spTgt（无其他未命中的 spTgt），直接移除整颗动画效果 par 节点
+                # 若当前 par 里只有本 spTgt（无其他未命中的 spTgt 且无 sldTgt 等非形状目标），直接移除整颗动画效果 par 节点
+                if cur.find(".//" + qn("p:sldTgt")) is not None:
+                    cur = parent
+                    continue
                 other_spids = set()
                 for t in cur.iter(qn("p:spTgt")):
                     try:
                         other_spids.add(int(t.get("spid")))
                     except (TypeError, ValueError):
                         pass
-                if other_spids <= spids:
+                if other_spids and other_spids <= spids:
                     victim = cur
                     if parent is not None and parent.tag.rsplit("}", 1)[-1] == "childTnLst":
                         break
@@ -177,28 +181,47 @@ def _remove_timing_for_spids(slide_el, spids: set[int]) -> int:
 
 
 def _set_rpr_ea_ordered(rpr, cjk_font: str) -> None:
-    """按 OOXML CT_TextCharacterProperties 顺序写入 <a:ea>（紧接 <a:latin> 之后）。"""
-    ea = rpr.find(qn("a:ea"))
-    if ea is None:
-        ea = rpr.makeelement(qn("a:ea"))
-        latin_el = rpr.find(qn("a:latin"))
-        if latin_el is not None:
-            latin_el.addnext(ea)
+    """按 OOXML CT_TextCharacterProperties 顺序写入 <a:ea>（委托 ooxml_utils）。"""
+    ooxml_utils.set_rpr_ea_ordered(rpr, cjk_font)
+
+
+def _append_text_with_breaks(p_el, text: str, tpl_rpr, cjk_font: str | None, end_rpr) -> None:
+    parts = str(text).split("\n")
+    for idx, part in enumerate(parts):
+        if idx > 0:
+            br_el = p_el.makeelement(qn("a:br"))
+            if tpl_rpr is not None:
+                br_rpr = copy.deepcopy(tpl_rpr)
+            else:
+                br_rpr = br_el.makeelement(qn("a:rPr"))
+                br_rpr.set("lang", "zh-CN")
+            if cjk_font:
+                _set_rpr_ea_ordered(br_rpr, cjk_font)
+            br_el.append(br_rpr)
+            if end_rpr is not None:
+                end_rpr.addprevious(br_el)
+            else:
+                p_el.append(br_el)
+        r_el = p_el.makeelement(qn("a:r"))
+        if tpl_rpr is not None:
+            rpr = copy.deepcopy(tpl_rpr)
         else:
-            after_tags = {qn(t) for t in ("a:cs", "a:sym", "a:hlinkClick", "a:hlinkMouseOver", "a:rtl", "a:extLst")}
-            inserted = False
-            for idx, child in enumerate(rpr):
-                if child.tag in after_tags:
-                    rpr.insert(idx, ea)
-                    inserted = True
-                    break
-            if not inserted:
-                rpr.append(ea)
-    ea.set("typeface", cjk_font)
+            rpr = r_el.makeelement(qn("a:rPr"))
+            rpr.set("lang", "zh-CN")
+        if cjk_font:
+            _set_rpr_ea_ordered(rpr, cjk_font)
+        r_el.append(rpr)
+        t_el = r_el.makeelement(qn("a:t"))
+        t_el.text = part
+        r_el.append(t_el)
+        if end_rpr is not None:
+            end_rpr.addprevious(r_el)
+        else:
+            p_el.append(r_el)
 
 
 def _replace_paragraph_text_preserve(p, new_text: str, cjk_font: str | None = None) -> None:
-    """原地重写单个段落的 runs，保留该段落 pPr 与首个 run 的 rPr，不动文本框其他段落。"""
+    """原地重写单个段落的 runs，保留该段落 pPr 与首个 run 的 rPr，换行转为 <a:br/>。"""
     p_el = p._p
     tpl_rpr = None
     for r in p.runs:
@@ -210,22 +233,7 @@ def _replace_paragraph_text_preserve(p, new_text: str, cjk_font: str | None = No
         for child in list(p_el.findall(qn(tag))):
             p_el.remove(child)
     end_rpr = p_el.find(qn("a:endParaRPr"))
-    r_el = p_el.makeelement(qn("a:r"))
-    if tpl_rpr is not None:
-        rpr = copy.deepcopy(tpl_rpr)
-    else:
-        rpr = r_el.makeelement(qn("a:rPr"))
-        rpr.set("lang", "zh-CN")
-    if cjk_font:
-        _set_rpr_ea_ordered(rpr, cjk_font)
-    r_el.append(rpr)
-    t_el = r_el.makeelement(qn("a:t"))
-    t_el.text = str(new_text)
-    r_el.append(t_el)
-    if end_rpr is not None:
-        end_rpr.addprevious(r_el)
-    else:
-        p_el.append(r_el)
+    _append_text_with_breaks(p_el, new_text, tpl_rpr, cjk_font, end_rpr)
 
 
 def _iter_shapes_flat(shapes):
@@ -312,21 +320,28 @@ def _apply_inplace_ops(
                 continue
             if match is not None:
                 match_str = str(match)
+                if not match_str:
+                    continue
                 shape_hit = False
                 for p in list(sh.text_frame.paragraphs):
-                    para_hit = False
-                    for r in p.runs:
-                        if match_str in r.text:
-                            r.text = r.text.replace(match_str, new_txt)
-                            if cjk_font:
-                                _set_rpr_ea_ordered(r._r.get_or_add_rPr(), cjk_font)
-                            para_hit = True
-                    # 无论前面单 run 是否已命中，只要整段文本中仍存在跨 run 的剩余匹配，均需兜底替换
-                    if match_str in p.text:
-                        replaced = p.text.replace(match_str, new_txt)
+                    orig_full = p.text
+                    if match_str not in orig_full:
+                        continue
+                    orig_runs = list(p.runs)
+                    per_run_hits = sum(r.text.count(match_str) for r in orig_runs)
+                    total_hits = orig_full.count(match_str)
+                    if per_run_hits == total_hits and "\n" not in new_txt:
+                        # 全部匹配均位于单个 run 内部：原地替换，完好保留多 run 样式且不二次替换
+                        for r in orig_runs:
+                            if match_str in r.text:
+                                r.text = r.text.replace(match_str, new_txt)
+                                if cjk_font:
+                                    _set_rpr_ea_ordered(r._r.get_or_add_rPr(), cjk_font)
+                        shape_hit = True
+                    else:
+                        # 存在跨 run 匹配或含换行符：基于原始整段文本一次性替换（避免 new_txt 含 match 时二次翻倍）
+                        replaced = orig_full.replace(match_str, new_txt)
                         _replace_paragraph_text_preserve(p, replaced, cjk_font=cjk_font)
-                        para_hit = True
-                    if para_hit:
                         shape_hit = True
                 if shape_hit:
                     stats["text"] += 1
@@ -377,19 +392,27 @@ def _apply_inplace_ops(
             raise FileNotFoundError(f"replace_image 找不到图片：{img_path}")
         img_ratio = None
         try:
-            from PIL import Image as _PILImage
-            with _PILImage.open(img_path) as _im:
-                if _im.width > 0 and _im.height > 0:
-                    img_ratio = _im.width / float(_im.height)
+            from PIL import Image as _PILImage, ImageOps as _PILImageOps
+            with _PILImage.open(img_path) as _raw_im:
+                _im = _PILImageOps.exif_transpose(_raw_im)
+                try:
+                    if _im.width > 0 and _im.height > 0:
+                        img_ratio = _im.width / float(_im.height)
+                finally:
+                    if _im is not _raw_im:
+                        _im.close()
         except Exception:
             img_ratio = None
         for sh in by_name.get(s_name, []):
+            if sh.shape_type == 6:  # 跳过组合容器本身，避免误改组内兄弟图片
+                continue
             el = sh._element
             blip = el.find(".//" + qn("a:blip"))
             if blip is None:
                 continue
             _, new_rid = slide.part.get_or_add_image_part(img_path)
             blip.set(qn("r:embed"), new_rid)
+            blip.attrib.pop(qn("r:link"), None)
             # 按新图宽高比与原框宽高比计算等比 cover 裁切，避免删掉 srcRect 造成画面拉伸变形
             crop_l = crop_t = crop_r = crop_b = 0
             try:
@@ -405,16 +428,13 @@ def _apply_inplace_ops(
                         crop_t = crop_b = max(0, min(45000, trim))
             except Exception:
                 crop_l = crop_t = crop_r = crop_b = 0
-            for bf in list(el.iter(qn("p:blipFill"))) + list(el.iter(qn("a:blipFill"))):
+            bf = blip.getparent()
+            if bf is not None and bf.tag in (qn("p:blipFill"), qn("a:blipFill")):
                 sr = bf.find(qn("a:srcRect"))
                 if crop_l or crop_t or crop_r or crop_b:
                     if sr is None:
                         sr = bf.makeelement(qn("a:srcRect"))
-                        blip_node = bf.find(qn("a:blip"))
-                        if blip_node is not None:
-                            blip_node.addnext(sr)
-                        else:
-                            bf.insert(0, sr)
+                        blip.addnext(sr)
                     for attr, val_c in (("l", crop_l), ("t", crop_t), ("r", crop_r), ("b", crop_b)):
                         if val_c > 0:
                             sr.set(attr, str(val_c))
@@ -493,16 +513,26 @@ def _replace_slide_with_page_spec(
     if wlog.degraded:
         raise RuntimeError(f"第 {page_no_1based} 页替换重绘触发降级：{'; '.join(wlog.records)}")
 
-    # 原位拼接：把新增的 sldId 移到目标索引 idx0，再卸载并删除旧页
+    # 原位拼接：把新增的 sldId 移到目标索引 idx0，再卸载并删除旧页，并同步更新 sectionLst/custShowLst
     sld_ids = prs.slides._sldIdLst
     idx0 = page_no_1based - 1
     old_sld_id = sld_ids[idx0]
     new_sld_id = sld_ids[-1]
     old_rid = old_sld_id.get(qn("r:id"))
+    old_id_val = old_sld_id.get("id")
+    new_rid = new_sld_id.get(qn("r:id"))
+    new_id_val = new_sld_id.get("id")
 
     sld_ids.remove(new_sld_id)
     old_sld_id.addprevious(new_sld_id)
     sld_ids.remove(old_sld_id)
+    remap = {}
+    if old_id_val and new_id_val:
+        remap[old_id_val] = new_id_val
+    if old_rid and new_rid:
+        remap[old_rid] = new_rid
+    if remap:
+        ooxml_utils.cleanup_presentation_slide_refs(prs, id_remap=remap)
     try:
         old_part = prs.part.related_part(old_rid)
         for node in list(old_part._element.findall(qn("p:timing"))) + list(old_part._element.findall(qn("p:transition"))):
@@ -560,7 +590,10 @@ def patch_deck(
         or brief.get("brandTheme")
         or brief.get("theme")
     )
-    if eff_theme_name:
+    if eff_theme_name == "from-template":
+        import template_probe
+        theme = build_deck.normalize_theme(template_probe.extract_theme_from_pptx(deck_abs, render_sample=False))
+    elif eff_theme_name:
         theme, _ = build_deck.resolve_theme(eff_theme_name, base_dir)
     else:
         theme, _ = build_deck.resolve_theme(build_deck.DEFAULT_THEME, base_dir)
@@ -581,9 +614,13 @@ def patch_deck(
             if filter_set is not None and pno not in filter_set:
                 continue
             if patch.get("replace_slide"):
+                eff_brief = brief if brief else {
+                    "pages": [patch["replace_slide"]],
+                    "charts": (ops_data or {}).get("charts") or {},
+                }
                 _replace_slide_with_page_spec(
                     prs, pno, patch["replace_slide"],
-                    brief or {"pages": [patch["replace_slide"]]},
+                    eff_brief,
                     theme, base_dir, build_dir, total_slides,
                 )
             else:

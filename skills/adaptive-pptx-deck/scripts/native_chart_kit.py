@@ -33,6 +33,7 @@ from pptx.util import Emu, Pt
 
 import chart_kit
 import deckkit
+import ooxml_utils
 
 NATIVE_CHART_TYPES: dict[str, XL_CHART_TYPE] = {
     "line": XL_CHART_TYPE.LINE_MARKERS,
@@ -84,8 +85,7 @@ def should_use_native(spec: dict[str, Any], brief: dict[str, Any] | None = None)
 
 
 def _hex(value: str, fallback: str = "1F1F1F") -> str:
-    raw = str(value or fallback).lstrip("#").strip().upper()
-    return raw if len(raw) == 6 else fallback
+    return ooxml_utils.normalize_hex(value, fallback=fallback)
 
 
 def _blend_hex(hex_a: str, hex_b: str, t: float) -> str:
@@ -213,7 +213,7 @@ def _excel_num_format(value_format: str | None, unit: str, values: list[Any]) ->
     unit_suffix = f'"{unit_esc}"' if unit_esc else ""
 
     if fmt:
-        m_pct = re.fullmatch(r"([^{}]*)\{:([+])?(,)?(?:\.(\d+))?%\}([^{}]*)", fmt)
+        m_pct = re.fullmatch(r"([^{}]*)\{(?:0)?:([+])?(,)?(?:\.(\d+))?%\}([^{}]*)", fmt)
         if m_pct:
             pre, plus, comma, dec_s, suf = m_pct.groups()
             dec = int(dec_s) if dec_s is not None else 0
@@ -225,16 +225,19 @@ def _excel_num_format(value_format: str | None, unit: str, values: list[Any]) ->
             if plus:
                 return f"{pre_q}+{base}{tail};{pre_q}-{base}{tail};{pre_q}{base}{tail}"
             return f"{pre_q}{base}{tail}"
-        m_num = re.fullmatch(r"([^{}]*)\{:([+])?(,)?(?:\.(\d+))?([fgd])\}([^{}]*)", fmt)
+        m_num = re.fullmatch(r"([^{}]*)\{(?:0)?:([+])?(0)?(\d+)?(,)?(?:\.(\d+))?([fFgGd])\}([^{}]*)", fmt)
         if m_num:
-            pre, plus, comma, dec_s, spec_ch, suf = m_num.groups()
+            pre, plus, zero_pad, width_s, comma, dec_s, spec_ch, suf = m_num.groups()
+            spec_low = spec_ch.lower()
             pre_q = f'"{pre.replace(chr(34), chr(34)*2)}"' if pre else ""
             suf_q = f'"{suf.replace(chr(34), chr(34)*2)}"' if suf else ""
             tail = suf_q + unit_suffix
-            if spec_ch == "g" and dec_s is None:
+            if spec_low == "g":
                 base = "#,##0.##" if comma else "General"
-            elif spec_ch == "f" and dec_s is None:
+            elif spec_low == "f" and dec_s is None:
                 base = "#,##0.00" if comma else "0.00"
+            elif spec_low == "d" and zero_pad and width_s and not comma:
+                base = "0" * max(1, int(width_s))
             else:
                 dec = int(dec_s) if dec_s is not None else 0
                 int_part = "#,##0" if comma else "0"
@@ -378,6 +381,33 @@ def add_native_chart(
     else:
         series_to_plot = series_list
 
+    # 在 add_chart 落盘前预校验 hole_size 与 x_rotation，避免报错后在幻灯片留下孤儿图表和嵌入 xlsx
+    hole_val = 58
+    if kind == "doughnut":
+        raw_hole = spec.get("hole_size", 58)
+        if raw_hole is None:
+            raw_hole = 58
+        if isinstance(raw_hole, bool):
+            raise ValueError(f"doughnut hole_size 不能为布尔值：{raw_hole!r}")
+        try:
+            hole_val = max(10, min(90, int(raw_hole)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"doughnut hole_size 非法：{raw_hole!r}") from exc
+
+    x_rot = 0.0
+    if kind not in PIE_LIKE_TYPES and kind not in ("hbar", "hbar_stacked"):
+        raw_rot = spec.get("x_rotation")
+        if raw_rot is not None:
+            if isinstance(raw_rot, bool):
+                raise ValueError(f"x_rotation 不能为布尔值：{raw_rot!r}")
+            try:
+                x_rot = float(raw_rot)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"x_rotation 非法：{raw_rot!r}") from exc
+            if not math.isfinite(x_rot):
+                raise ValueError(f"x_rotation 必须是有限数值：{raw_rot!r}")
+            x_rot = max(-90.0, min(90.0, x_rot))
+
     chart_data = CategoryChartData()
     chart_data.categories = cats
     for idx, s in enumerate(series_to_plot):
@@ -428,13 +458,6 @@ def add_native_chart(
             plot.overlap = 100
 
     if kind == "doughnut":
-        raw_hole = spec.get("hole_size", 58)
-        if raw_hole is None:
-            raw_hole = 58
-        try:
-            hole_val = max(10, min(90, int(raw_hole)))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"doughnut hole_size 非法：{raw_hole!r}") from exc
         plot_el = plot._element
         hole = plot_el.find(qn("c:holeSize"))
         if hole is None:
@@ -506,7 +529,6 @@ def add_native_chart(
             crosses_el.set("val", "max")
             _place_child(cat_ax._element, crosses_el)
         _set_line_sppr(cat_ax._element, hair_hex, width_pt=0.75, alpha=0.9)
-        x_rot = float(spec.get("x_rotation") or 0.0) if kind not in ("hbar", "hbar_stacked") else 0.0
         _set_txpr(cat_ax._element, latin, cjk, tick_sz, muted_hex, rot_deg=x_rot)
 
         val_ax.has_major_gridlines = True

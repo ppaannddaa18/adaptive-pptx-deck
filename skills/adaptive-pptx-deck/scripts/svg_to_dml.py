@@ -110,7 +110,7 @@ def strip_ns(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
-def parse_length(val: Any, default: float = 0.0, ref: float = 100.0) -> float:
+def parse_length(val: Any, default: float = 0.0, ref: float = 100.0, em_base: float = 12.0) -> float:
     if val is None:
         return default
     s = str(val).strip()
@@ -134,7 +134,9 @@ def parse_length(val: Any, default: float = 0.0, ref: float = 100.0) -> float:
         return num * 72.0 / 2.54
     if unit == "mm":
         return num * 72.0 / 25.4
-    if unit in ("em", "rem"):
+    if unit == "em":
+        return num * float(em_base)
+    if unit == "rem":
         return num * 12.0
     return num
 
@@ -746,16 +748,8 @@ def add_custom_paths_shape(
     has_fill = bool(fill or (gradient and gradient.get("stops")))
     has_stroke = bool(stroke and stroke_width > 0)
 
-    for sub in all_subpaths:
-        p_el = etree.SubElement(path_lst, qn("a:path"))
-        p_el.set("w", str(gw))
-        p_el.set("h", str(gh))
-        is_closed = any(op[0] == "Z" for op in sub)
-        if not has_fill or (not is_closed and fill is None and gradient is None):
-            p_el.set("fill", "none")
-        if not has_stroke:
-            p_el.set("stroke", "0")
-        for op in sub:
+    def _emit_ops(p_el, sub_ops) -> None:
+        for op in sub_ops:
             kind = op[0]
             if kind == "M":
                 mv = etree.SubElement(p_el, qn("a:moveTo"))
@@ -775,6 +769,38 @@ def add_custom_paths_shape(
                     pt_el.set("y", _to_grid(cp)[1])
             elif kind == "Z":
                 etree.SubElement(p_el, qn("a:close"))
+
+    # 复合填充路径（如环形/镂空）：把所有闭合子路径写入同一个 <a:path> 以触发 DrawingML 绕数镂空
+    if has_fill and len(all_subpaths) > 1:
+        closed_subs = [sub for sub in all_subpaths if any(op[0] == "Z" for op in sub)]
+        open_subs = [sub for sub in all_subpaths if not any(op[0] == "Z" for op in sub)]
+        if closed_subs:
+            p_el = etree.SubElement(path_lst, qn("a:path"))
+            p_el.set("w", str(gw))
+            p_el.set("h", str(gh))
+            if not has_stroke:
+                p_el.set("stroke", "0")
+            for sub in closed_subs:
+                _emit_ops(p_el, sub)
+        for sub in open_subs:
+            p_el = etree.SubElement(path_lst, qn("a:path"))
+            p_el.set("w", str(gw))
+            p_el.set("h", str(gh))
+            p_el.set("fill", "none")
+            if not has_stroke:
+                p_el.set("stroke", "0")
+            _emit_ops(p_el, sub)
+    else:
+        for sub in all_subpaths:
+            p_el = etree.SubElement(path_lst, qn("a:path"))
+            p_el.set("w", str(gw))
+            p_el.set("h", str(gh))
+            is_closed = any(op[0] == "Z" for op in sub)
+            if not has_fill or (not is_closed and fill is None and gradient is None):
+                p_el.set("fill", "none")
+            if not has_stroke:
+                p_el.set("stroke", "0")
+            _emit_ops(p_el, sub)
 
     # 严格按 OOXML <p:spPr> 顺序装配：xfrm → custGeom → fill → ln → effectLst
     sp_pr.append(cust)
@@ -919,13 +945,10 @@ def _merged_attrs(el: ET.Element, inherited: dict[str, Any]) -> dict[str, Any]:
         if val is not None and val != "inherit":
             cur[key] = val
 
-    # opacity 向下叠乘
+    # opacity 向下叠乘（统一使用 _parse_opacity_val 支持小数与百分比）
     op_raw = style.get("opacity") if "opacity" in style else el.get("opacity")
     if op_raw is not None:
-        try:
-            cur["opacity"] = float(cur.get("opacity", 1.0)) * max(0.0, min(1.0, float(op_raw)))
-        except ValueError:
-            pass
+        cur["opacity"] = _parse_opacity_val(cur.get("opacity", 1.0), 1.0) * _parse_opacity_val(op_raw, 1.0)
     if el.get("data-unit"):
         cur["data-unit"] = el.get("data-unit").strip()
     return cur
@@ -1069,29 +1092,45 @@ def _extract_text_lines(
             _push_run(txt0, attrs)
 
     cur_y = base_y
-    for idx, child in enumerate(el):
-        if strip_ns(child.tag) != "tspan":
-            continue
-        c_attrs = _merged_attrs(child, attrs)
+    raw_base_fs = parse_length(attrs.get("font-size"), 12.0, ref=12.0, em_base=12.0)
+
+    def _walk_tspan(ts_node: ET.Element, parent_attrs: dict[str, Any], idx_hint: int) -> None:
+        nonlocal cur_runs, cur_y
+        c_attrs = _merged_attrs(ts_node, parent_attrs)
+        c_fs = parse_length(c_attrs.get("font-size"), raw_base_fs, ref=raw_base_fs, em_base=raw_base_fs)
         has_newline = False
-        dy_val = parse_length(child.get("dy"), 0.0)
-        y_attr = child.get("y")
-        next_y = parse_length(y_attr, cur_y) if y_attr is not None else (cur_y + dy_val)
+        dy_val = parse_length(ts_node.get("dy"), 0.0, ref=c_fs, em_base=c_fs)
+        y_attr = ts_node.get("y")
+        next_y = parse_length(y_attr, cur_y, ref=c_fs, em_base=c_fs) if y_attr is not None else (cur_y + dy_val)
         if cur_runs and (dy_val > 0.5 or (y_attr is not None and abs(next_y - cur_y) > 0.5)):
             has_newline = True
-        elif cur_runs and child.get("x") is not None and idx > 0 and y_attr is None and abs(dy_val) <= 0.5:
+        elif cur_runs and ts_node.get("x") is not None and idx_hint > 0 and y_attr is None and abs(dy_val) <= 0.5:
             has_newline = True
         if has_newline:
             if cur_runs:
                 cur_runs[-1]["text"] = cur_runs[-1]["text"].rstrip()
             lines.append(cur_runs)
             cur_runs = []
+        if y_attr is not None or abs(dy_val) > 1e-6:
             cur_y = next_y
-        txt = _norm_ws("".join(child.itertext()))
-        if not cur_runs:
-            txt = txt.lstrip()
-        if txt:
-            _push_run(txt, c_attrs)
+        if ts_node.text:
+            txt = _norm_ws(ts_node.text)
+            if not cur_runs:
+                txt = txt.lstrip()
+            if txt:
+                _push_run(txt, c_attrs)
+        for sub_idx, sub_ch in enumerate(ts_node):
+            if strip_ns(sub_ch.tag) == "tspan":
+                _walk_tspan(sub_ch, c_attrs, sub_idx + 1)
+                if sub_ch.tail and sub_ch.tail.strip():
+                    _push_run(_norm_ws(sub_ch.tail), c_attrs)
+            elif sub_ch.text:
+                _push_run(_norm_ws(sub_ch.text), c_attrs)
+
+    for idx, child in enumerate(el):
+        if strip_ns(child.tag) != "tspan":
+            continue
+        _walk_tspan(child, attrs, idx)
         if child.tail and child.tail.strip():
             tail_txt = _norm_ws(child.tail)
             _push_run(tail_txt, attrs)
@@ -1119,6 +1158,11 @@ def _estimate_min_content_y(root: ET.Element, vw: float, vh: float) -> float | N
     def _walk(node: ET.Element, mat: tuple[float, float, float, float, float, float]) -> None:
         tag = strip_ns(node.tag)
         if tag in ("defs", "clipPath", "marker", "symbol", "linearGradient", "radialGradient", "title", "desc", "metadata"):
+            return
+        st = parse_style(node.get("style"))
+        disp = (st.get("display") or node.get("display") or "").strip().lower()
+        vis = (st.get("visibility") or node.get("visibility") or "").strip().lower()
+        if disp == "none" or vis == "hidden":
             return
         tr = node.get("transform")
         cur_mat = mat_mul(mat, parse_transform(tr)) if tr else mat
@@ -1162,11 +1206,16 @@ def _estimate_min_content_y(root: ET.Element, vw: float, vh: float) -> float | N
             nums = [float(v) for v in re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", node.get("points") or "")]
             pts = [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
         elif tag == "path":
-            for sub in parse_svg_path(node.get("d") or ""):
-                for op in sub:
-                    for coord in op[1:]:
-                        if isinstance(coord, tuple) and len(coord) == 2:
-                            pts.append(coord)
+            d_str = (node.get("d") or "").strip()
+            if d_str:
+                try:
+                    for sub in parse_svg_path(d_str):
+                        for op in sub:
+                            for coord in op[1:]:
+                                if isinstance(coord, tuple) and len(coord) == 2:
+                                    pts.append(coord)
+                except ValueError:
+                    pass
         for px, py in pts:
             _, ty = apply_mat(cur_mat, px, py)
             _upd(ty)
@@ -1194,6 +1243,8 @@ def compile_svg_to_slide(
     import icon_kit  # 局部导入，避免模块顶层循环依赖
 
     expanded = expand_theme_tokens(svg_text, theme)
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", expanded, re.I):
+        raise ValueError("安全拦截：禁止在 SVG 中包含 <!DOCTYPE> 或 <!ENTITY> 声明")
     try:
         root = ET.fromstring(expanded)
     except ET.ParseError as exc:
@@ -1321,19 +1372,7 @@ def compile_svg_to_slide(
         shape_units[name] = owner[1] if owner else None
 
     emitted = 0
-
-    def _parse_opacity(val: Any, default: float = 1.0) -> float:
-        if val is None:
-            return default
-        s = str(val).strip()
-        if not s:
-            return default
-        try:
-            if s.endswith("%"):
-                return max(0.0, min(1.0, float(s[:-1]) / 100.0))
-            return max(0.0, min(1.0, float(s)))
-        except ValueError:
-            return default
+    MAX_EMITTED_SHAPES = 2000
 
     def _transformed_bbox(mat: tuple[float, ...], x0: float, y0: float, w0: float, h0: float) -> tuple[float, float, float, float]:
         pts = [
@@ -1348,6 +1387,10 @@ def compile_svg_to_slide(
 
     def _walk(node: ET.Element, inherited: dict[str, Any], mat: tuple[float, ...], use_stack: frozenset[str] = frozenset()) -> None:
         nonlocal emitted
+        if emitted >= MAX_EMITTED_SHAPES:
+            if not any("形状总数超过上限" in w for w in warnings):
+                warnings.append(f"SVG 编译形状总数超过上限 ({MAX_EMITTED_SHAPES})，已截断后续节点")
+            return
         tag = strip_ns(node.tag)
         if tag in ("defs", "title", "desc", "metadata", "marker", "clipPath", "linearGradient", "radialGradient", "symbol"):
             return
@@ -1366,15 +1409,16 @@ def compile_svg_to_slide(
             return
 
         scale_f = mat_scale_factor(cur_mat)
-        op_all = _parse_opacity(cur_attrs.get("opacity", 1.0), 1.0)
-        fill_op = op_all * _parse_opacity(cur_attrs.get("fill-opacity", 1.0), 1.0)
-        stroke_op = op_all * _parse_opacity(cur_attrs.get("stroke-opacity", 1.0), 1.0)
+        cur_em = parse_length(cur_attrs.get("font-size"), 12.0, ref=12.0, em_base=12.0)
+        op_all = _parse_opacity_val(cur_attrs.get("opacity", 1.0), 1.0)
+        fill_op = op_all * _parse_opacity_val(cur_attrs.get("fill-opacity", 1.0), 1.0)
+        stroke_op = op_all * _parse_opacity_val(cur_attrs.get("stroke-opacity", 1.0), 1.0)
 
         fill_raw = cur_attrs.get("fill", "#000000" if tag not in ("line", "polyline", "use") else "none")
         stroke_raw = cur_attrs.get("stroke", "none")
         fill_hex, fill_a, fill_grad = _resolve_paint(fill_raw, fill_op, gradients)
         stroke_hex, stroke_a, _ = _resolve_paint(stroke_raw, stroke_op, gradients)
-        stroke_w = parse_length(cur_attrs.get("stroke-width"), 1.0 if stroke_hex else 0.0) * scale_f
+        stroke_w = parse_length(cur_attrs.get("stroke-width"), 1.0 if stroke_hex else 0.0, ref=min(vw, vh), em_base=cur_em) * scale_f
         eff_stroke_hex = stroke_hex if (stroke_hex and stroke_w > 0) else None
         dash_xml, dash_enum = _dash_from_svg(cur_attrs.get("stroke-dasharray"))
         shadow = _shadow_from_el(node, theme)
@@ -1382,13 +1426,13 @@ def compile_svg_to_slide(
         has_head_arrow = bool(cur_attrs.get("marker-start") and "url(" in str(cur_attrs.get("marker-start")))
 
         if tag == "rect":
-            rx0 = parse_length(node.get("x"), 0.0)
-            ry0 = parse_length(node.get("y"), 0.0)
-            rw0 = parse_length(node.get("width"), 0.0)
-            rh0 = parse_length(node.get("height"), 0.0)
+            rx0 = parse_length(node.get("x"), 0.0, ref=vw, em_base=cur_em)
+            ry0 = parse_length(node.get("y"), 0.0, ref=vh, em_base=cur_em)
+            rw0 = parse_length(node.get("width"), 0.0, ref=vw, em_base=cur_em)
+            rh0 = parse_length(node.get("height"), 0.0, ref=vh, em_base=cur_em)
             if rw0 <= 0 or rh0 <= 0:
                 return
-            rad0 = parse_length(node.get("rx") or node.get("ry"), 0.0)
+            rad0 = parse_length(node.get("rx") or node.get("ry"), 0.0, ref=min(rw0, rh0), em_base=cur_em)
             if mat_is_axis_aligned(cur_mat):
                 p0 = apply_mat(cur_mat, rx0, ry0)
                 p1 = apply_mat(cur_mat, rx0 + rw0, ry0 + rh0)
@@ -1430,13 +1474,13 @@ def compile_svg_to_slide(
             return
 
         if tag in ("circle", "ellipse"):
-            cx0 = parse_length(node.get("cx"), 0.0)
-            cy0 = parse_length(node.get("cy"), 0.0)
+            cx0 = parse_length(node.get("cx"), 0.0, ref=vw, em_base=cur_em)
+            cy0 = parse_length(node.get("cy"), 0.0, ref=vh, em_base=cur_em)
             if tag == "circle":
-                rx0 = ry0 = parse_length(node.get("r"), 0.0)
+                rx0 = ry0 = parse_length(node.get("r"), 0.0, ref=min(vw, vh), em_base=cur_em)
             else:
-                rx0 = parse_length(node.get("rx"), 0.0)
-                ry0 = parse_length(node.get("ry"), 0.0)
+                rx0 = parse_length(node.get("rx"), 0.0, ref=vw, em_base=cur_em)
+                ry0 = parse_length(node.get("ry"), 0.0, ref=vh, em_base=cur_em)
             if rx0 <= 0 or ry0 <= 0:
                 return
             if mat_is_axis_aligned(cur_mat):
@@ -1485,10 +1529,12 @@ def compile_svg_to_slide(
             return
 
         if tag == "line":
-            x1 = parse_length(node.get("x1"), 0.0)
-            y1 = parse_length(node.get("y1"), 0.0)
-            x2 = parse_length(node.get("x2"), 0.0)
-            y2 = parse_length(node.get("y2"), 0.0)
+            if eff_stroke_hex is None:
+                return
+            x1 = parse_length(node.get("x1"), 0.0, ref=vw, em_base=cur_em)
+            y1 = parse_length(node.get("y1"), 0.0, ref=vh, em_base=cur_em)
+            x2 = parse_length(node.get("x2"), 0.0, ref=vw, em_base=cur_em)
+            y2 = parse_length(node.get("y2"), 0.0, ref=vh, em_base=cur_em)
             p1 = apply_mat(cur_mat, x1, y1)
             p2 = apply_mat(cur_mat, x2, y2)
             box_pt = (min(p1[0], p2[0]), min(p1[1], p2[1]), max(1.0, abs(p2[0] - p1[0])), max(1.0, abs(p2[1] - p1[1])))
@@ -1498,7 +1544,7 @@ def compile_svg_to_slide(
                 p1,
                 p2,
                 theme,
-                color=stroke_hex or (theme.get("colors") or {}).get("muted", "55524D"),
+                color=eff_stroke_hex,
                 width=max(0.5, stroke_w or 1.2),
                 dash=dash_enum,
                 arrow=has_tail_arrow,
@@ -1565,8 +1611,11 @@ def compile_svg_to_slide(
             return
 
         if tag == "text":
-            tx0 = parse_length(node.get("x"), 0.0)
-            ty0 = parse_length(node.get("y"), 0.0)
+            first_ts = next((ch for ch in node if strip_ns(ch.tag) == "tspan"), None)
+            raw_tx = node.get("x") if node.get("x") is not None else (first_ts.get("x") if first_ts is not None else None)
+            raw_ty = node.get("y") if node.get("y") is not None else (first_ts.get("y") if first_ts is not None else None)
+            tx0 = parse_length(raw_tx, 0.0, ref=vw, em_base=cur_em)
+            ty0 = parse_length(raw_ty, 0.0, ref=vh, em_base=cur_em)
             px, py = apply_mat(cur_mat, tx0, ty0)
             paras, main_sz = _extract_text_lines(node, cur_attrs, tx0, ty0, scale_f, theme)
             if not paras:
@@ -1577,8 +1626,6 @@ def compile_svg_to_slide(
                 default=main_sz * 2.0,
             )
             box_w = max(main_sz * 1.8, min(slide_w_pt - 16.0, max_line_w * 1.18 + 10.0))
-            line_h = main_sz * 1.38
-            box_h = max(line_h + 4.0, len(paras) * line_h + 4.0)
 
             anchor_svg = str(cur_attrs.get("text-anchor") or "start").strip().lower()
             if anchor_svg == "middle":
@@ -1593,6 +1640,13 @@ def compile_svg_to_slide(
                 bx = max(2.0, px)
                 box_w = min(box_w, max(main_sz * 1.8, slide_w_pt - bx - 4.0))
 
+            # 在最终 box_w 确定后按各段真实最大字号与折行重算高度，避免大字 run 或窄框换行裁切
+            est_h = deckkit.estimate_height(
+                deckkit._as_paras(paras), main_sz, max(10.0, box_w), line_spacing=1.18, space_after=2
+            )
+            max_run_sz = max((r["size"] for p in paras for r in p["runs"]), default=main_sz)
+            box_h = max(max_run_sz * 1.38 + 4.0, est_h + 4.0)
+
             baseline = str(cur_attrs.get("dominant-baseline") or "auto").strip().lower()
             if baseline in ("middle", "central"):
                 by = py - box_h / 2.0
@@ -1602,7 +1656,7 @@ def compile_svg_to_slide(
                 v_anchor = "top"
             else:
                 # 标准 SVG alphabetic 基线：文字顶部约在基线上方 0.92 * font_size
-                by = py - main_sz * 0.92
+                by = py - max_run_sz * 0.92
                 v_anchor = "top"
 
             by = max(2.0, min(slide_h_pt - box_h - 2.0, by))
@@ -1630,17 +1684,17 @@ def compile_svg_to_slide(
         if tag == "image":
             href = node.get(f"{{{XLINK_NS}}}href") or node.get("href") or ""
             href = href.strip()
-            if not href or href.lower().startswith(("http://", "https://", "data:")):
+            if not href or href.lower().startswith(("http://", "https://", "file://", "ftp://", "data:")):
                 warnings.append(f"SVG <image> 不支持外链或 data URI：{href[:48]}")
                 return
             img_path = href if os.path.isabs(href) else os.path.normpath(os.path.join(base_dir, href))
             if not os.path.isfile(img_path):
                 warnings.append(f"SVG <image> 本地文件不存在：{img_path}")
                 return
-            ix0 = parse_length(node.get("x"), 0.0)
-            iy0 = parse_length(node.get("y"), 0.0)
-            iw0 = parse_length(node.get("width"), 0.0)
-            ih0 = parse_length(node.get("height"), 0.0)
+            ix0 = parse_length(node.get("x"), 0.0, ref=vw, em_base=cur_em)
+            iy0 = parse_length(node.get("y"), 0.0, ref=vh, em_base=cur_em)
+            iw0 = parse_length(node.get("width"), 0.0, ref=vw, em_base=cur_em)
+            ih0 = parse_length(node.get("height"), 0.0, ref=vh, em_base=cur_em)
             if iw0 <= 0 or ih0 <= 0:
                 return
             box_pt = _transformed_bbox(cur_mat, ix0, iy0, iw0, ih0)
@@ -1657,16 +1711,18 @@ def compile_svg_to_slide(
 
         if tag == "use":
             href = (node.get(f"{{{XLINK_NS}}}href") or node.get("href") or "").strip()
-            ux = parse_length(node.get("x"), 0.0)
-            uy = parse_length(node.get("y"), 0.0)
-            uw = parse_length(node.get("width"), 24.0)
-            uh = parse_length(node.get("height"), 24.0)
+            ux = parse_length(node.get("x"), 0.0, ref=vw, em_base=cur_em)
+            uy = parse_length(node.get("y"), 0.0, ref=vh, em_base=cur_em)
+            raw_uw = node.get("width")
+            raw_uh = node.get("height")
+            uw = parse_length(raw_uw, 24.0, ref=vw, em_base=cur_em)
+            uh = parse_length(raw_uh, 24.0, ref=vh, em_base=cur_em)
             if href.startswith("#icon:"):
                 icon_key = href[len("#icon:"):].strip()
                 box_pt = _transformed_bbox(cur_mat, ux, uy, uw, uh)
                 name = _alloc_name(node, "icon", box_pt)
                 col = stroke_hex or fill_hex or (theme.get("colors") or {}).get("accent", "1F1F1F")
-                sw_icon = max(1.0, parse_length(cur_attrs.get("stroke-width"), 1.8) * scale_f)
+                sw_icon = max(1.0, parse_length(cur_attrs.get("stroke-width"), 1.8, ref=min(vw, vh), em_base=cur_em) * scale_f)
                 shp = icon_kit.add_icon(slide, box_pt, icon_key, theme, color=col, stroke_width=sw_icon, name=name, opacity=op_all)
                 if shp is None:
                     warnings.append(f"SVG <use> 未知图标：{icon_key!r}")
@@ -1684,13 +1740,20 @@ def compile_svg_to_slide(
                 next_stack = use_stack | {ref_id}
                 if strip_ns(ref_el.tag) == "symbol":
                     vb_attr = ref_el.get("viewBox")
-                    if vb_attr and (node.get("width") or node.get("height")):
+                    if vb_attr and (raw_uw is not None or raw_uh is not None):
                         try:
                             svx, svy, svw, svh = _parse_viewbox(ref_el)
-                            use_mat = mat_mul(
-                                use_mat,
-                                (uw / svw, 0.0, 0.0, uh / svh, -svx * (uw / svw), -svy * (uh / svh)),
-                            )
+                            eff_uw = parse_length(raw_uw, svw, ref=vw, em_base=cur_em) if raw_uw is not None else None
+                            eff_uh = parse_length(raw_uh, svh, ref=vh, em_base=cur_em) if raw_uh is not None else None
+                            if eff_uw is not None and eff_uh is None:
+                                eff_uh = eff_uw * (svh / svw)
+                            elif eff_uh is not None and eff_uw is None:
+                                eff_uw = eff_uh * (svw / svh)
+                            if eff_uw and eff_uh and svw > 0 and svh > 0:
+                                use_mat = mat_mul(
+                                    use_mat,
+                                    (eff_uw / svw, 0.0, 0.0, eff_uh / svh, -svx * (eff_uw / svw), -svy * (eff_uh / svh)),
+                                )
                         except ValueError:
                             pass
                     sym_attrs = _merged_attrs(ref_el, cur_attrs)

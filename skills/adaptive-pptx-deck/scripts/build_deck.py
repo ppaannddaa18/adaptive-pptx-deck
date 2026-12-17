@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -23,6 +24,7 @@ from pptx.util import Pt
 import archetypes
 import chart_kit
 import native_chart_kit
+import ooxml_utils
 import photo_kit
 import safeio
 import semantics
@@ -187,24 +189,29 @@ class Ctx:
             self.warn("CHART_MISSING", slot=slot, material=key,
                       reason=f"简报里没有图表定义：{key!r}", action="placeholder")
             return None
+        eff_scale = self.scale if self.scale > 0.1 else 1.0
+        chart_dpi = int(round(200 * max(1.0, eff_scale)))
         digest = hashlib.md5(
-            json.dumps({"spec": spec, "colors": self.theme["colors"],
-                        "fonts": self.theme["fonts"]}, sort_keys=True,
-                       ensure_ascii=False).encode("utf-8")
+            json.dumps({
+                "spec": spec,
+                "colors": self.theme["colors"],
+                "fonts": self.theme["fonts"],
+                "scale": round(eff_scale, 3),
+                "dpi": chart_dpi,
+            }, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()[:8]
         safe_key = re.sub(r"[^A-Za-z0-9_-]+", "_", str(key)).strip("_")[:40] or "chart"
         out = os.path.join(self.build_dir, "charts",
                            f"{safe_key}_{int(round(width_pt))}x{int(round(height_pt))}_{digest}.png")
         if not os.path.exists(out):
             try:
-                eff_scale = self.scale if self.scale > 0.1 else 1.0
                 chart_kit.render(
                     spec,
                     self.theme,
                     out,
                     width_pt / eff_scale,
                     height_pt / eff_scale,
-                    dpi=int(round(200 * max(1.0, eff_scale))),
+                    dpi=chart_dpi,
                 )
             except ValueError as exc:  # 数据校验失败：按既有规则降级为图表占位
                 self.warn("CHART_DATA", slot=slot, material=key,
@@ -285,9 +292,17 @@ def load_json(path):
 
 
 def normalize_theme(theme):
-    """为缺少 v2 字段的旧主题或 derive 主题补全默认值。"""
-    t = dict(theme)
+    """为缺少 v2 字段的旧主题、极简自定义主题或 derive 主题补全默认值。"""
+    t = dict(theme or {})
     colors = dict(t.get("colors") or {})
+    colors.setdefault("bg", "F5F2EC")
+    colors.setdefault("text", "141414")
+    colors.setdefault("muted", "524F4A")
+    colors.setdefault("dim", "7A756D")
+    colors.setdefault("panel", "FFFFFF")
+    colors.setdefault("panel_hi", "ECE7DF")
+    colors.setdefault("hair", "DDD7CD")
+    colors.setdefault("accent", "D0281E")
     colors.setdefault("accent2", colors.get("accent", "1F1F1F"))
     colors.setdefault("accent3", colors["accent2"])
     colors.setdefault("on_accent", "FFFFFF")
@@ -309,6 +324,16 @@ def normalize_theme(theme):
     t["fonts"] = fonts
 
     ts = dict(t.get("type_scale") or {})
+    ts.setdefault("title", 28)
+    ts.setdefault("kicker", 10)
+    ts.setdefault("body", 12)
+    ts.setdefault("caption", 9.5)
+    ts.setdefault("page", 9.5)
+    ts.setdefault("foot", 8.5)
+    ts.setdefault("h", 14)
+    ts.setdefault("kpi", 44)
+    ts.setdefault("section", 46)
+    ts.setdefault("min", 6.5)
     sec = float(ts.get("section", 46))
     kpi = float(ts.get("kpi", 44))
     h = float(ts.get("h", 14))
@@ -409,6 +434,8 @@ def clear_slides(prs):
         r_id = sld_id.get(qn("r:id"))
         prs.part.drop_rel(r_id)
         sld_ids.remove(sld_id)
+    # 同步清理旧模板残留的 <p14:sectionLst> 与 <p:custShowLst>，防止悬空 slide ID 触发修复提示
+    ooxml_utils.cleanup_presentation_slide_refs(prs, clear_all=True)
 
 
 def strip_placeholders(slide):
@@ -464,9 +491,9 @@ def add_furniture(ctx, page, index, total, sections=None):
     if kind == "svg" and str(page.get("chrome", "furniture")).strip().lower() == "none":
         return
     dialect = ctx.theme.get("dialect") or (ctx.theme.get("decor") or {}).get("style") or "academic"
-    has_bg = "bg_image" in page
-    flip = bool(page.get("flip", False))
     bg_src = getattr(ctx, "_native_bg_source", None)
+    has_bg = bool(bg_src) or any(s.name == "a_bg" for s in ctx.slide.shapes)
+    flip = bool(page.get("flip", False))
 
     if ctx.brief.get("page_numbers", True) and index > 1:
         # 根据各主题方言门面页及原生背景图右下角亮度自动选用高对比度页码颜色
@@ -663,17 +690,21 @@ def build(brief_path, out_path, template=None, theme_override=None, pages_filter
     canvas_scale = min(W / float(ref[0]), H / float(ref[1]))
     margin = round(float(theme.get("geometry", {}).get("margin_pt", 48)) * canvas_scale, 1)
 
-    meta = brief.get("meta", {})
+    meta = brief.get("meta") if isinstance(brief.get("meta"), dict) else {}
     if meta.get("title"):
-        prs.core_properties.title = meta["title"]
+        prs.core_properties.title = str(meta["title"])
     if meta.get("subject"):
-        prs.core_properties.subject = meta["subject"]
+        prs.core_properties.subject = str(meta["subject"])
     if meta.get("author"):
-        prs.core_properties.author = meta["author"]
+        prs.core_properties.author = str(meta["author"])
 
-    all_pages = list(enumerate(brief.get("pages", []), 1))
-    if not all_pages:
+    raw_pages = brief.get("pages")
+    if not isinstance(raw_pages, list) or not raw_pages:
         raise SystemExit("简报的 pages 为空：至少需要一页（封面或正文）。")
+    for idx_p, item_p in enumerate(raw_pages, 1):
+        if not isinstance(item_p, dict):
+            raise SystemExit(f"简报第 {idx_p} 页应为对象（dict），实际是 {type(item_p).__name__}")
+    all_pages = list(enumerate(raw_pages, 1))
     sections = collect_sections(all_pages)
     total_pages = len(all_pages)
     numbered_pages = all_pages
@@ -689,10 +720,14 @@ def build(brief_path, out_path, template=None, theme_override=None, pages_filter
     chart_modes_by_page = {}
     default_layout = blank_layout(prs)
     for index, page in numbered_pages:
-        if page.get("source") == "svg" or page.get("svg_file") or page.get("svg"):
+        if (
+            str(page.get("source") or "").strip().lower() == "svg"
+            or page.get("svg_file")
+            or page.get("svg")
+        ):
             kind = "svg"
         else:
-            kind = page.get("archetype", "bullets")
+            kind = page.get("archetype") or "bullets"
         fn = archetypes.REGISTRY.get(kind)
         if fn is None:
             raise SystemExit(f"未知版式 {kind!r}；可用：{', '.join(sorted(archetypes.REGISTRY))}")
@@ -718,8 +753,13 @@ def build(brief_path, out_path, template=None, theme_override=None, pages_filter
         if ctx.chart_modes:
             chart_modes_by_page[out_page] = dict(ctx.chart_modes)
 
-    # 先存到同目录暂存文件并读回字节，再与清单/派生主题一起成组提交（契约 §3.2）。
-    stage_path = out_abs + ".stage.pptx"
+    # 先存到同目录唯一暂存文件并读回字节，再与清单/派生主题一起成组提交（避免并发冲突）
+    out_dir = os.path.dirname(out_abs)
+    os.makedirs(out_dir, exist_ok=True)
+    fd, stage_path = tempfile.mkstemp(
+        prefix=os.path.basename(out_abs) + ".", suffix=".stage.pptx", dir=out_dir
+    )
+    os.close(fd)
     deck_bytes = None
     try:
         prs.save(stage_path)
