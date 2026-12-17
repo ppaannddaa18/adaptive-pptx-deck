@@ -179,13 +179,11 @@ PowerPoint 会把它淡入，或者把同名但无关的形状当成同一个对
 - **chain_start**：成员删原入场、按该轨 `add_entrances` 补同拍（`role=morph-entry`），
   三条例外不影响链起点。
 - **卡片组件（F3，`_card_component_groups`）**：第 2 页起，`role=r`、高度 ≥0.5in、非
-  `!!` 的卡片，只要上一页存在任意卡片（包括 chain_start 锚点），即视为跨页卡片组件。
-  记录 `kind=card`；卡片本身是轨道成员时 `track=!!heroN`（deck 里会被改名），否则
-  `track=anchor=卡片名`。成员 = 卡片自身（轨道成员卡除外）+ bbox 完全包含（容差 0.02in）
-  的内容，嵌套归面积最小的卡片；默认删掉成员的全部入场，写
-  `allowedStatic(reason=component)`。不设面积比门槛；面积超过页面 35% 的卡片跳过；
-  chain_start 锚点/成员、`!!` 开头、第 1 页不参与。命中形状同时从轨道记录的
-  `kept`/`ambiguous` 里清掉，否则 `component_record_complete` 会判“效果已删”。
+  `!!`、未超页面 35% 面积上限、未被整页盖板压住、且不在轨道组件记录中的非轨道卡片，
+  只要上一页存在任意卡片即视为跨页卡片组件。记录 `kind=card`、`track=anchor=卡片名`。
+  成员 = 卡片自身 + 同层且 `z > card.z` 且 bbox 完全包含（容差 0.02in）的内容，嵌套归面积最小的卡片；
+  默认删掉成员的全部入场，写 `allowedStatic(reason=component)`。所有已由轨道组件管理的锚点及其
+  `members`/`kept`/`ambiguous` 均被排除，不覆盖 v4 规则 2/3 与 `over_cap`。
 - **空档**：筛选后页首/相邻效果空档 > 400ms 时，把空档之后的效果整体前移
   (空档−400)ms，只改 delay；登记在顶层 `componentShifts`。
 - **开关**：默认开启；`--no-component-protect` 关闭后输出与旧版逐字节相同。
@@ -295,7 +293,7 @@ python "$SK\scripts\morph_first.py" `
 |---|---|
 | `--deck` / `--out` | 输入 / 成品，绝对路径；原文件不动 |
 | `--inventory` | 可选 `shapes.json`；不传则自动跑 `retrofit/inventory.py` |
-| `--profile` / `--duration` | 动效档位 / Morph 切换秒数 |
+| `--profile` / `--duration` | 动效档位 / Morph 切换秒数（`morph_first.py` 默认 `0.6s`，单跑 `morph_plan.py` 默认 `0.75s`） |
 | `--rail-color` | 进度条颜色，如 `D99A2B` |
 | `--no-rail` | 不加 `!rail_track` / `!!rail` |
 | `--no-bg` | 关闭背景修正（默认把铺满纯色底拉满并写 `<p:bg>`） |
@@ -313,11 +311,8 @@ python "$SK\scripts\morph_first.py" `
 3. `morph_plan.py` 定轨（默认加 rail）。
 4. `motion_spec.py --morph-plan plan.json`：排除轨道成员，基于**原名**给剩余形状排动画，
    写顶层 `morphSlides`、`allowedStatic(reason=morph)`、链起点 `morph-entry`。
-5. `morph_apply.py`：改名成 `!!…`、写 `p159`、同步 spec（映射 `!!`、补 `allowedStatic`、
-   重算 `totalMs`）。
-6. `motion_apply.py`：把剩余动画写到平滑后的 deck。
-7. `inspect_deck.py` + `morph_audit.py`；任一有 FAIL 退出非 0，`--work` 保留用于排错。
-   `INCOMPLETE` 不会让入口返回非 0，交付前还要看两份报告的 `deliverable` / `incomplete`。
+5. **合并 COM 写入**：在单次 `PowerPointSession` 中依次完成 `morph_apply`（改 `!!` 名、图片换壳、写 `p159`、同步 spec）与 `motion_apply`（写入全部剩余入场并修补 `RiseSmall`），将原 5 次 COM 冷启动压缩为 2 次（1 写 + 1 读）。
+6. `inspect_deck.py` + `morph_audit.py`（`morph_audit` 优先复用 `inspect.json` 带 sha256 校验的 `comSnapshot`）；任一有 FAIL 或 `deliverable=false` 默认退出非 0（调试可加 `--allow-incomplete`），`--work` 保留用于排错。
 
 `--no-anim`：第 4 步改用 `motion_spec --morph-plan --no-effects` 生成零效果 spec
 （顶层显式 `animMode="morph-only"`），跳过第 6 步 `motion_apply`。此时验收用

@@ -255,7 +255,7 @@ Wipe(22)+方向 1（从下），`rotate` 换成 Zoom(23)；只有 v1 条目（�
 `page_family_variety` 都读 spec：如果拿平滑前的 spec 校验平滑后的 deck，会同时出现
 「补入场族=None」和「该页只剩 2 种」两类假失败。
 
-规矩：**动效 → 平滑 → 用同步后的 spec 跑 inspect**。补入场由平滑决定，不是选效果的
+规矩：默认走 **C-lite（`morph_first.py`：`morph_plan → motion_spec --morph-plan → 合并写入 Morph + 动画 → 用同步后的 spec 跑 inspect`）**；若使用兼容模式 `--anim-first`，则必须 **动效 → 平滑 → 用同步后的 spec 跑 inspect**。补入场由平滑决定，不是选效果的
 结果，所以 `morph_apply` 会给它 `family` 并标 `override`；`morphSlides` 里的页，
 页内类型/族多样性交给 `morph_audit`，inspect 跳过。重跑 `motion_spec` 会按原名生成
 新 spec，而形状已经改成 `!!` 前缀，`motion_apply` 会以「缺少形状」中止——这是顺序保护。
@@ -310,11 +310,10 @@ retrofit 导出的 inventory 里它是 `title` unit，R1 才生效。`--anim-fir
 本页 4 张”时直接跳过。
 
 现行 `motion_spec` 在轨道组件之后追加 `_card_component_groups`（第 2 页起、
-`role=r`、高度 ≥0.5in、非 `!!`、非 chain_start；只要上一页存在任意卡片即成立）：
-把「卡片 + bbox 完全包含（容差 0.02in）的内容」作为一条 `kind=card` 记录，默认删掉
-全部入场，写 `allowedStatic(reason=component)`。不设面积比门槛；面积超过页面 35% 的
-卡片跳过；卡片本身是 `!!heroN` 轨道成员时只收编卡内内容，不删轨道入场（deck 里会被
-改名）。命中形状同时从轨道记录的 `kept`/`ambiguous` 里清掉。
+`role=r`、高度 ≥0.5in、非 `!!`、非轨道锚点、未超 35% 面积上限且未被整页盖板压住；只要上一页存在任意卡片即成立）：
+把「卡片 + 同层且 z 序在卡片之上的 bbox 完全包含（容差 0.02in）内容」作为一条 `kind=card` 记录，默认删掉
+全部入场，写 `allowedStatic(reason=component)`。凡已由 `_component_groups` 接管的轨道锚点及其成员/`kept`/`ambiguous`
+一律排除在卡片规则之外，确保 v4 规则 2/3（`foreign_counterpart` / `covered_anchor`）与 `over_cap` 保护不被覆盖。
 
 排查：
 - 卡片仍弹出 → 看该卡是否在 `components[].kind=="card"` 里；没有则检查上一页是否

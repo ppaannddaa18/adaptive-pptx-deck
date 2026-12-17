@@ -1063,16 +1063,27 @@ class PlanBOfflineTests(unittest.TestCase):
         self.assertEqual(synced["componentShifts"][0]["shape"], "!c_fig")
         self.assertEqual(synced["componentShifts"][0]["shapes"], ["!c_fig", "!r_card1"])
 
-        # 4) morph_first.apply_simple_transitions 写入原生 <p:fade/> 且不破坏 CT_Slide 顺序
+        # 4) morph_first.apply_simple_transitions 写入规范 <mc:AlternateContent> + <p:fade/> 且不破坏 CT_Slide 顺序
         fade_deck = os.path.join(self.root, "fade_test.pptx")
         prs.save(fade_deck)
         cnt = morph_first.apply_simple_transitions(fade_deck, kind="fade", duration_ms=450)
         self.assertEqual(cnt, len(prs.slides) - 1)
         prs_f = Presentation(fade_deck)
-        self.assertIsNone(prs_f.slides[0]._element.find(qn("p:transition")))
-        tr2 = prs_f.slides[1]._element.find(qn("p:transition"))
+        self.assertIsNone(prs_f.slides[0]._element.find(".//" + qn("p:transition")))
+        mc_ac = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
+        mc_choice = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Choice"
+        mc_fb = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+        ac2 = prs_f.slides[1]._element.find(mc_ac)
+        self.assertIsNotNone(ac2)
+        choice2 = ac2.find(mc_choice)
+        fb2 = ac2.find(mc_fb)
+        self.assertIsNotNone(choice2)
+        self.assertEqual(choice2.get("Requires"), "p14")
+        tr2 = choice2.find(qn("p:transition"))
         self.assertIsNotNone(tr2)
         self.assertIsNotNone(tr2.find(qn("p:fade")))
+        self.assertIsNotNone(fb2)
+        self.assertIsNotNone(fb2.find(qn("p:transition") + "/" + qn("p:fade")))
 
         # 5) morph_first._clean_stale_work_inventory 自动清理陈旧中间清单
         stale_work = os.path.join(self.root, "stale_work")
@@ -1521,7 +1532,7 @@ class PlanBOfflineTests(unittest.TestCase):
             req_upd = urllib.request.Request(
                 f"{base}/api/slide/1",
                 data=json.dumps({"page": {"archetype": "cover", "title": "工作台改版标题", "subtitle": "V2"}}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-Studio-Token": ctx.auth_token},
                 method="POST",
             )
             with urllib.request.urlopen(req_upd, timeout=5) as r:
@@ -1530,7 +1541,7 @@ class PlanBOfflineTests(unittest.TestCase):
             req_reb = urllib.request.Request(
                 f"{base}/api/rebuild",
                 data=json.dumps({"page": 1, "full": False, "skipRender": True}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-Studio-Token": ctx.auth_token},
                 method="POST",
             )
             with urllib.request.urlopen(req_reb, timeout=15) as r:
@@ -1542,7 +1553,7 @@ class PlanBOfflineTests(unittest.TestCase):
             req_ann = urllib.request.Request(
                 f"{base}/api/annotations",
                 data=json.dumps({"action": "add", "page": 2, "xPct": 42.5, "yPct": 31.0, "text": "对齐右边界"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-Studio-Token": ctx.auth_token},
                 method="POST",
             )
             with urllib.request.urlopen(req_ann, timeout=5) as r:
@@ -2194,7 +2205,10 @@ class PlanBOfflineTests(unittest.TestCase):
         g_map = {sh.name: sh for sh in sl_grad.shapes}
         self.assertIn("r_g", g_map)
         self.assertIn("q_p", g_map)
-        self.assertEqual(len(g_map["q_p"]._element.findall(".//" + qn("a:path"))), 2)
+        # 复合填充路径合并入单 <a:path>（含 2 组 moveTo/close）以保留 DrawingML 镂空语义
+        self.assertEqual(len(g_map["q_p"]._element.findall(".//" + qn("a:path"))), 1)
+        self.assertEqual(len(g_map["q_p"]._element.findall(".//" + qn("a:moveTo"))), 2)
+        self.assertEqual(len(g_map["q_p"]._element.findall(".//" + qn("a:close"))), 2)
 
         # 4) svg_lint: 无 theme 告警未解析令牌、重复 id、circle 越界、tspan 小字号、双 image 累加拦截
         r_tok = svg_lint.lint_svg('<svg viewBox="0 0 960 540"><rect x="40" y="40" width="80" height="40" fill="{{missing_tok}}"/></svg>')
@@ -2454,7 +2468,7 @@ class PlanBOfflineTests(unittest.TestCase):
             req_arr = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/slide/1",
                 data=b'[1, 2, 3]',
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-Studio-Token": ctx.auth_token},
                 method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as cm_a:

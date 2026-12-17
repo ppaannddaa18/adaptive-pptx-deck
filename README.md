@@ -120,9 +120,9 @@ python "$SK\scripts\morph_first.py" --deck "$OUT\deck.pptx" `
 
 # Step 5：复验与逐页视觉渲染 QA
 python "$SK\scripts\inspect_deck.py" --deck "$OUT\deck_morph_anim.pptx" `
-    --spec "$OUT\build\morph_first\anim_spec.json" --json "$OUT\build\morph_first\audit.json"
+    --spec "$OUT\build\morph_first\anim_spec.json" --json "$OUT\build\morph_first\inspect.json"
 python "$SK\scripts\morph_audit.py" --plan "$OUT\build\morph_first\morph.json" `
-    --inspect "$OUT\build\morph_first\audit.json" --json "$OUT\build\morph_first\morph_audit.json"
+    --inspect "$OUT\build\morph_first\inspect.json" --json "$OUT\build\morph_first\morph_audit.json"
 python "$SK\scripts\render_qa.py" --deck "$OUT\deck_morph_anim.pptx" --out "$OUT\qa"
 ```
 
@@ -175,8 +175,9 @@ adaptive-pptx-deck/
             ├── template_probe.py             # 模板结构探测
             ├── template_providers/           # 7 大在线可编辑源 + local 本地源适配器
             ├── build_deck.py                 # 简报编译主入口
-            ├── archetypes.py                 # 17 种版式原型注册表与渲染实现
+            ├── archetypes/                   # 17 种版式原型模块化包（common/frontmatter/layouts/data_pages）
             ├── deckkit.py / units.py / safeio.py / semantics.py / theme_lint.py / com_utils.py
+            ├── net_utils.py / qa_common.py / ooxml_utils.py  # 网络 SSRF/体积安全、四态 QA 汇总、OOXML 公共工具
             ├── native_chart_kit.py           # PowerPoint 原生可编辑图表生成
             ├── chart_kit.py                  # matplotlib 高清 PNG 图表回退
             ├── icon_kit.py                   # 离线 SVG 矢量图标渲染
@@ -185,11 +186,12 @@ adaptive-pptx-deck/
             ├── preview_studio.py             # 本地交互式预览工作台服务
             ├── patch_deck.py                 # 存量 PPTX 局部保真修改 (Preserve-Edit)
             ├── narration_sync.py             # 演讲备注配音与自动翻页 (Opt-in)
-            ├── morph_first.py                # Morph 优先总控流水线
+            ├── morph_first.py                # Morph 优先总控流水线（合并 COM 会话）
             ├── morph_plan.py / morph_apply.py / morph_audit.py / morph_probe.py
             ├── motion_spec.py / motion_apply.py
             ├── inspect_deck.py / render_qa.py / make_template.py
             ├── test_planb_offline.py         # 方案 B 离线回归测试（26 项）
+            ├── test_audit_regressions.py     # 全量修复与安全/边界回归测试套件
             └── retrofit/                     # 旧稿改造工具组 (inventory / spec_fixups / probe_motion / photo_hunt)
 ```
 

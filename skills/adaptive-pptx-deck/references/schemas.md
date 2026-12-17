@@ -108,34 +108,36 @@
 {
   "schema": 2,
   "name": "swiss-modern",
+  "dialect": "swiss",
   "reference_size": [960, 540],
   "colors": {
-    "bg": "F6F3EE", "panel": "FFFFFF", "panel_hi": "EDE8E0",
-    "accent": "E63B2E", "accent2": "1F1F1F", "accent3": "F2A93B",
-    "warn": "B92B1F", "text": "141414", "muted": "55524D", "dim": "9A958D",
-    "hair": "DDD7CD", "on_accent": "0E0E0E", "on_warn": "FFFFFF",
-    "block": "141414", "on_block": "F6F3EE", "on_block_muted": "ABA59C",
-    "grad_from": "E63B2E", "grad_to": "F2A93B", "shadow": "000000"
+    "bg": "F5F2EC", "panel": "FFFFFF", "panel_hi": "EAE5DC",
+    "accent": "D0281E", "accent2": "1A1A1A", "accent3": "C48B3B",
+    "warn": "A81E17", "text": "141414", "muted": "524F4A", "dim": "8E8981",
+    "hair": "D8D2C8", "on_accent": "FFFFFF", "on_warn": "FFFFFF",
+    "block": "141414", "on_block": "F6F3EE", "on_block_muted": "E6D4CF",
+    "grad_from": "D0281E", "grad_to": "A31B13", "shadow": "000000"
   },
   "fonts": {
     "latin": "Arial", "cjk": "Noto Sans SC",
-    "head_latin": "Bahnschrift", "head_cjk": "Noto Sans SC"
+    "head_latin": "Bahnschrift", "head_cjk": "Noto Sans SC",
+    "num_latin": "Bahnschrift"
   },
   "type_scale": {
-    "kicker": 9.5, "title": 31, "section": 46, "kpi": 44,
+    "kicker": 9.0, "title": 32, "section": 48, "kpi": 46,
     "h": 14, "body": 12, "caption": 9, "foot": 7.5, "page": 8, "min": 6,
-    "display": 56, "hero": 132, "quote": 26, "watermark": 220, "index": 22
+    "display": 56, "hero": 148, "quote": 28, "watermark": 220, "index": 22
   },
   "geometry": {
     "radius": 0, "hairline": 0.75, "card_gap": 14,
     "margin_pt": 48, "grid_cols": 12, "gutter_pt": 16
   },
   "effects": {
-    "card": "flat|outline|shadow",
-    "shadow": { "blur_pt": 14, "dist_pt": 4, "dir_deg": 90, "alpha": 0.14 },
-    "gradient_blocks": true, "watermark_alpha": 0.07
+    "card": "flat",
+    "shadow": { "blur_pt": 12, "dist_pt": 3, "dir_deg": 90, "alpha": 0.10 },
+    "gradient_blocks": true, "watermark_alpha": 0.08
   },
-  "decor": { "style": "swiss", "top_bar_pt": 3.5, "corner_tick": true, "frame": false },
+  "decor": { "style": "swiss", "top_bar_pt": 4.0, "corner_tick": false, "frame": false },
   "scrim": { "mode": "left", "strength": 0.88 },
   "template": "../templates/swiss-modern.pptx",
   "layouts": { "cover": "AG Cover", "section": "AG Section", "closing": "AG Closing", "quote": "AG Section", "*": "AG Content" }
@@ -342,7 +344,7 @@ area = (w 换算成英寸) × (h 换算成英寸) ÷ (widthPt/72 × heightPt/72)
   "gestureFamilies": ["rise", "rotate"], "followWindowMs": 80, "familyShareMax": 0.55,
   "tierBands": { "small_max": 0.03, "large_min": 0.12 },
   "tierTravel": { "S": 0.04, "M": 0.025, "L": 0.015 },
-  "titleSignature": true, "titleSignatureExclude": ["cover", "section", "closing"],
+  "titleSignature": true, "titleSignatureExclude": ["cover", "section", "closing", "quote"],
   "slides": [ { "slide": 2, "archetype": "kpis", "totalMs": 1140, "shapeCount": 25,
     "allowedStatic": [ { "shape": "p_page", "role": "p", "reason": "skip" } ],
     "effects": [ { "shape": "r_card0", "role": "r", "class": "container",

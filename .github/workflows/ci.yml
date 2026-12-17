@@ -37,5 +37,34 @@ jobs:
       - name: Syntax check all Python scripts
         run: python -m compileall -q skills/adaptive-pptx-deck/scripts
 
+      - name: Lint built-in themes and sample SVG
+        run: |
+          python skills/adaptive-pptx-deck/scripts/theme_lint.py --all
+          python skills/adaptive-pptx-deck/scripts/svg_lint.py --svg skills/adaptive-pptx-deck/assets/sample_arch.svg
+
       - name: Run Plan B offline regression suite
         run: python skills/adaptive-pptx-deck/scripts/test_planb_offline.py
+
+      - name: Run Audit Regression Suite
+        run: python skills/adaptive-pptx-deck/scripts/test_audit_regressions.py
+
+      - name: Offline build + static-only inspect smoke test on sample briefs
+        run: |
+          python -c "
+          import json, os, subprocess, sys, tempfile
+          sk = os.path.abspath('skills/adaptive-pptx-deck')
+          with tempfile.TemporaryDirectory(prefix='ci-smoke-') as td:
+              for name in ('brief.sample.json', 'brief.hybrid_v2.sample.json'):
+                  sub = os.path.join(td, name.replace('.json', ''))
+                  os.makedirs(sub, exist_ok=True)
+                  deck = os.path.join(sub, 'deck.pptx')
+                  rep = os.path.join(sub, 'inspect.json')
+                  subprocess.run([sys.executable, os.path.join(sk, 'scripts', 'build_deck.py'),
+                                  '--brief', os.path.join(sk, 'assets', name), '--out', deck], check=True)
+                  subprocess.run([sys.executable, os.path.join(sk, 'scripts', 'inspect_deck.py'),
+                                  '--deck', deck, '--static-only', '--json', rep], check=True)
+                  data = json.load(open(rep, encoding='utf-8'))
+                  assert data.get('deliverable') is True, f'{name} not deliverable: {data}'
+                  assert data.get('failed') == 0 and data.get('incomplete') == 0, f'{name} incomplete: {data}'
+                  print(f'[ok] CI smoke passed: {name}')
+          "

@@ -136,7 +136,8 @@ def cmd_doctor(args):
     print("2) 依赖")
     missing = []
     for module, label in (("pptx", "python-pptx"), ("PIL", "Pillow"),
-                          ("matplotlib", "matplotlib"), ("pymupdf", "PyMuPDF")):
+                          ("matplotlib", "matplotlib"), ("pymupdf", "PyMuPDF"),
+                          ("lxml", "lxml")):
         try:
             __import__(module)
             _ok(label)
@@ -288,19 +289,20 @@ def cmd_demo(args):
     brief = os.path.join(ROOT, "assets", "brief.sample.json")
     deck = os.path.join(outdir, "demo.pptx")
     inventory = os.path.join(outdir, "build", "deck_shapes.json")
-    spec_path = os.path.join(outdir, "build", "anim_spec.json")
+    pure_anim = bool(getattr(args, "pure_anim", False))
+    final_deck = os.path.join(outdir, "demo_anim.pptx" if pure_anim else "demo_morph_anim.pptx")
+    work_dir = os.path.join(outdir, "build", "pure_anim" if pure_anim else "morph_first")
 
-    # 契约 §2.2：示例简报是只读输入，不能与本次任何一个输出指向同一文件
+    # 示例简报是只读输入，不能与本次任何一个输出指向同一文件
     safeio.require_distinct(
-        [(brief, deck), (brief, inventory), (brief, spec_path)],
+        [(brief, deck), (brief, inventory), (brief, final_deck)],
         context="guide demo")
 
     import build_deck
-    import motion_spec
     import inspect_deck
     import render_qa
 
-    print(f"[1/5] 建页 -> {deck}")
+    print(f"[1/4] 建页 -> {deck}")
     build_deck.build(brief, deck)
 
     if getattr(args, "static_only", False):
@@ -328,59 +330,50 @@ def cmd_demo(args):
         print(f"完成（静态交付模式）。打开：{deck}")
         return 0
 
-    print("[2/5] 生成动效规格")
-    with open(inventory, "r", encoding="utf-8") as fh:
-        inventory_data = json.load(fh)
-    with open(os.path.join(ROOT, "assets", "motion", "restrained.json"), "r",
-              encoding="utf-8") as fh:
-        profile = json.load(fh)
-    spec = motion_spec.build(inventory_data, profile)
-    safeio.atomic_write_json(spec_path, spec, backup_suffix=".pre-guide")
-    print(f"      {sum(len(s['effects']) for s in spec['slides'])} 个效果")
-
-    print("[3/5] 写入动画")
-    try:
-        import motion_apply
-        applied, warnings = motion_apply.apply_spec(
-            deck, spec, os.path.splitext(deck)[0] + ".pre-anim.pptx",
-            spec_path=spec_path)
-    except Exception as exc:
-        # 契约 §5.2 F14：动画写入失败必须非零退出并说明原因，不能降级成警告后报“完成”
-        _fail(f"动画写入失败：{type(exc).__name__}: {exc}")
-        print("      静态页面已生成，但没有动画；"
-              "在装有 PowerPoint 的 Windows 上重跑本命令")
+    mode_label = "纯动画（--pure-anim）" if pure_anim else "Morph 优先（C-lite）"
+    print(f"[2/4] 动效编排与自动验收（{mode_label}） -> {final_deck}")
+    import morph_first
+    mf_argv = [
+        "--deck", deck,
+        "--inventory", inventory,
+        "--out", final_deck,
+        "--work", work_dir,
+        "--profile", "restrained",
+    ]
+    if pure_anim:
+        mf_argv.append("--pure-anim")
+    rc = morph_first.main(mf_argv)
+    if rc != 0:
+        _fail(f"morph_first.py 失败（rc={rc}）；在装有 PowerPoint 的 Windows 上排查后重跑")
         return 1
-    print(f"      写入 {applied} 个效果")
-    for warning in warnings or []:
-        print(f"      [warn] {warning}")
 
-    print("[4/5] 严格校验")
-    checks = inspect_deck.inspect(deck, spec_path)
-    failed, incomplete, required_missing = _check_totals(checks)
-    if failed:
-        names = [str(c.get("name", "?")) for c in failed]
-        _fail(f"严格校验失败 {len(failed)} 项：{', '.join(names) or '见报告'}")
-    elif incomplete:
-        names = [str(c.get("name", "?"))
-                 for c in (required_missing or incomplete)]
-        _fail(f"严格校验未完成 {len(incomplete)} 项（缺证据，不能算通过）："
-              f"{', '.join(names) or '见报告'}")
-    else:
-        _ok("严格校验通过")
+    print("[3/4] 核对验收报告")
+    reports_to_check = [("inspect", os.path.join(work_dir, "inspect.json"))]
+    if not pure_anim:
+        reports_to_check.append(("morph_audit", os.path.join(work_dir, "morph_audit.json")))
+    for label, rpath in reports_to_check:
+        if not os.path.isfile(rpath):
+            _fail(f"缺少验收报告：{rpath}")
+            return 1
+        with open(rpath, "r", encoding="utf-8-sig") as fh:
+            rep = json.load(fh)
+        if rep.get("failed") or rep.get("incomplete") or rep.get("deliverable") is not True:
+            _fail(
+                f"{label} 未达交付标准：failed={rep.get('failed')} "
+                f"incomplete={rep.get('incomplete')} deliverable={rep.get('deliverable')}"
+            )
+            return 1
+        _ok(f"{label} 验收通过（deliverable=true）")
 
-    print("[5/5] 渲染")
+    print("[4/4] 渲染")
     try:
-        render_qa.render(deck, os.path.join(outdir, "qa"))
+        render_qa.render(final_deck, os.path.join(outdir, "qa"))
     except Exception as exc:
-        # 契约 §5.1：外部工具失败转成失败，不能打一行警告后照常宣告完成
         _fail(f"渲染失败：{type(exc).__name__}: {exc}")
         return 1
 
     print()
-    if failed or incomplete:
-        _fail("演示流程没有全部通过；先按上面的失败项修复，再重跑")
-        return 1
-    print(f"完成。打开：{deck}")
+    print(f"完成。打开：{final_deck}")
     print(f"页面预览：{os.path.join(outdir, 'qa')}")
     print(f"看懂结构后，用 init 生成你自己的简报：python \"{_sibling('guide.py')}\" init")
     return 0
@@ -501,7 +494,7 @@ def _content_page(kind, index):
                 {"h": "第二步", "t": "按阶段推进核心任务并产出中间产物。"},
                 {"h": "第三步", "t": "对照核查清单完成校验与交付。"},
             ],
-            "takeaway": "把实施步骤压缩到 3–5 步，每步一句话说明产出。",
+            "takeaway": "把实施步骤压缩到 3–4 步，每步一句话说明产出。",
             "footnote": f"{tag}：步骤页适合展示先后顺序与执行路径",
         }
     if kind == "table":
@@ -618,8 +611,10 @@ def cmd_init(args):
 
     title = args.title if (args.title is not None and str(args.title).strip()) else _ask("标题", "示例：季度经营复盘", str)
     subtitle = args.subtitle if args.subtitle is not None else _ask("副标题（可留空）", "副标题：一句话说明这份材料回答什么问题", str)
-    pages = args.pages if args.pages is not None else _ask("目标页数（3–40）", 8, int)
-    pages = max(3, min(40, int(pages)))
+    raw_pages = args.pages if args.pages is not None else _ask("目标页数（3–40）", 8, int)
+    pages = max(3, min(40, int(raw_pages)))
+    if int(raw_pages) != pages:
+        _warn(f"--pages={raw_pages} 超出 [3, 40]，已自动夹紧到 {pages} 页")
 
     theme = args.theme or "swiss-modern"
 
@@ -651,14 +646,19 @@ def cmd_init(args):
     print()
     print("这份简报是占位内容，请先逐页替换成真实材料（pages 数组里的 title / body / items / steps）。")
     print()
-    print("下一步（第 2 步：检索候选模板并交由人工看图确认选定）：")
-    print(f"  python {_quote(_sibling('template_hub.py'))} search --q {_quote(title)} --source all --limit 20 --out {_quote(search_dir)}")
-    print(f"  # 查看 {os.path.join(search_dir, 'candidates_contact.jpg')}，由用户确认编号后再拉取：")
-    print(f"  python {_quote(_sibling('template_hub.py'))} fetch --from-search {_quote(os.path.join(search_dir, 'candidates.json'))} --pick <用户确认编号>")
-    print()
-    print("确认模板后建页与加动效：")
-    print(f"  python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief_path)} --template-id <template_id> --out {_quote(deck)}")
-    print(f"  python {_quote(_sibling('morph_first.py'))} --deck {_quote(deck)} --inventory {_quote(os.path.join(outdir, 'build', 'deck_shapes.json'))} --out {_quote(os.path.join(outdir, 'deck_morph_anim.pptx'))} --work {_quote(os.path.join(outdir, 'build', 'morph_first'))}")
+    if template:
+        print("下一步（已绑定本地母版，替换内容后直接建页与加动效）：")
+        print(f"  python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief_path)} --template {_quote(os.path.abspath(template))} --out {_quote(deck)}")
+        print(f"  python {_quote(_sibling('morph_first.py'))} --deck {_quote(deck)} --inventory {_quote(os.path.join(outdir, 'build', 'deck_shapes.json'))} --out {_quote(os.path.join(outdir, 'deck_morph_anim.pptx'))} --work {_quote(os.path.join(outdir, 'build', 'morph_first'))}")
+    else:
+        print("下一步（第 2 步：检索候选模板并交由人工看图确认选定）：")
+        print(f"  python {_quote(_sibling('template_hub.py'))} search --q {_quote(title)} --source all --limit 20 --out {_quote(search_dir)}")
+        print(f"  # 查看 {os.path.join(search_dir, 'candidates_contact.jpg')}，由用户确认编号后再拉取：")
+        print(f"  python {_quote(_sibling('template_hub.py'))} fetch --from-search {_quote(os.path.join(search_dir, 'candidates.json'))} --pick <用户确认编号>")
+        print()
+        print("确认模板后建页与加动效：")
+        print(f"  python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief_path)} --template-id <template_id> --out {_quote(deck)}")
+        print(f"  python {_quote(_sibling('morph_first.py'))} --deck {_quote(deck)} --inventory {_quote(os.path.join(outdir, 'build', 'deck_shapes.json'))} --out {_quote(os.path.join(outdir, 'deck_morph_anim.pptx'))} --work {_quote(os.path.join(outdir, 'build', 'morph_first'))}")
     return 0
 
 
@@ -701,17 +701,30 @@ def cmd_outline(args):
 
 # ---------------------------------------------------------------- next
 
+_SKIP_PPTX_TOKENS = (
+    ".pre-anim", ".pre-morph", ".pre-plan", ".pre-trans",
+    ".work", ".stage.pptx", ".merged-work", "_narrated.pptx",
+)
+
+
 def _find_deck(outdir):
-    morph_deck = os.path.join(outdir, "deck_morph_anim.pptx")
     preferred = os.path.join(outdir, "deck.pptx")
-    if os.path.exists(morph_deck) and (not os.path.exists(preferred) or _mtime(morph_deck) >= _mtime(preferred)):
-        return morph_deck
+    anim_outputs = [
+        os.path.join(outdir, "deck_morph_anim.pptx"),
+        os.path.join(outdir, "deck_morph.pptx"),
+        os.path.join(outdir, "deck_anim.pptx"),
+    ]
+    existing_anim = [p for p in anim_outputs if os.path.exists(p)]
+    if existing_anim:
+        newest_anim = max(existing_anim, key=_mtime)
+        if not os.path.exists(preferred) or _mtime(newest_anim) >= _mtime(preferred):
+            return newest_anim
     if os.path.exists(preferred):
         return preferred
     candidates = []
     for path in glob.glob(os.path.join(outdir, "*.pptx")):
         name = os.path.basename(path)
-        if ".pre-anim" in name or ".pre-morph" in name or ".work" in name:
+        if any(tok in name for tok in _SKIP_PPTX_TOKENS):
             continue
         candidates.append(path)
     candidates.sort(key=os.path.getmtime, reverse=True)
@@ -736,18 +749,105 @@ def _has_animations(deck):
 
 
 def _template_info_of(brief_path):
+    """读取 brief.json 的模板与标题信息；文件损坏时抛 ValueError/OSError 快速失败。"""
+    with open(brief_path, "r", encoding="utf-8-sig") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError(f"brief.json 顶层应为 JSON 对象，得到 {type(data).__name__}")
+    template_id = (data.get("templateId") or "").strip() or None
+    template = data.get("template")
+    if template and not os.path.isabs(template):
+        template = os.path.join(os.path.dirname(os.path.abspath(brief_path)), template)
+    template = template if template and os.path.exists(template) else None
+    title = ((data.get("meta") or {}).get("title") or "").strip()
+    return template_id, template, title
+
+
+def _spec_is_morph_only(spec_path):
     try:
-        with open(brief_path, "r", encoding="utf-8") as fh:
+        with open(spec_path, "r", encoding="utf-8-sig") as fh:
             data = json.load(fh)
-        template_id = (data.get("templateId") or "").strip() or None
-        template = data.get("template")
-        if template and not os.path.isabs(template):
-            template = os.path.join(os.path.dirname(os.path.abspath(brief_path)), template)
-        template = template if template and os.path.exists(template) else None
-        title = ((data.get("meta") or {}).get("title") or "").strip()
-        return template_id, template, title
+        return isinstance(data, dict) and str(data.get("animMode") or "").lower() == "morph-only"
     except Exception:
-        return None, None, ""
+        return False
+
+
+def _validate_report_file(report_path, label, rerun_cmd, *, static_only=False):
+    """校验一份四态 JSON 报告（inspect.json / morph_audit.json / audit.json）。
+
+    返回 (state, rc)：state ∈ {"ok", "incomplete", "static_only_mismatch", "fail"}。
+    """
+    try:
+        with open(report_path, "r", encoding="utf-8-sig") as fh:
+            report = json.load(fh)
+    except (OSError, ValueError) as exc:
+        _fail(f"{label} 报告读不了：{report_path}：{exc}")
+        print(f"下一步：重新跑 {label}，覆盖这份报告")
+        print(f"  {rerun_cmd}")
+        return "fail", 1
+    if not isinstance(report, dict):
+        _fail(f"{label} 报告格式不对：顶层应为 JSON 对象，得到 {type(report).__name__}")
+        print(f"下一步：重新跑 {label}，覆盖这份报告")
+        print(f"  {rerun_cmd}")
+        return "fail", 1
+    try:
+        failed = _report_count(report, "failed")
+        incomplete = _report_count(report, "incomplete")
+    except ValueError as exc:
+        _fail(f"{label} 报告字段畸形：{exc}")
+        print(f"下一步：重新跑 {label}，覆盖这份报告")
+        print(f"  {rerun_cmd}")
+        return "fail", 1
+    deliverable = report.get("deliverable")
+    if deliverable is not None and not isinstance(deliverable, bool):
+        _fail(f"{label} 报告字段畸形：deliverable 应为布尔值，得到 {deliverable!r}")
+        print(f"下一步：重新跑 {label}，覆盖这份报告")
+        print(f"  {rerun_cmd}")
+        return "fail", 1
+    skipped = report.get("skipped") or []
+    if not isinstance(skipped, list):
+        _fail(f"{label} 报告字段畸形：skipped 应为列表，得到 {skipped!r}")
+        print(f"下一步：重新跑 {label}，覆盖这份报告")
+        print(f"  {rerun_cmd}")
+        return "fail", 1
+
+    if failed > 0:
+        failed_names = [str(c.get("name", "?"))
+                        for c in report.get("checks", [])
+                        if isinstance(c, dict) and _check_status(c) == FAIL]
+        print(f"{label} 还有 {failed} 项失败：{', '.join(failed_names) or '见报告'}")
+        print("修好后重跑：")
+        print(f"  {rerun_cmd}")
+        return "fail", 1
+
+    if not static_only and report.get("staticOnly") is True:
+        print("校验报告来自 --static-only 静态交付模式，未覆盖动效与 COM 校验。")
+        print("若需完整动效交付，请补跑全量校验（或显式传 --static-only 继续静态流程）：")
+        print(f"  {rerun_cmd}")
+        return "static_only_mismatch", 0
+
+    complete = (incomplete == 0 and not skipped)
+    if deliverable is not None:
+        complete = complete and deliverable
+    if not complete:
+        missing_names = [str(c.get("name", "?"))
+                         for c in report.get("checks", [])
+                         if isinstance(c, dict)
+                         and _check_status(c) == INCOMPLETE]
+        parts = []
+        if incomplete:
+            parts.append(f"{incomplete} 项未完成（INCOMPLETE）")
+        if skipped:
+            parts.append("跳过 " + ", ".join(str(item) for item in skipped))
+        if deliverable is False:
+            parts.append("deliverable=false")
+        print(f"{label} 还没完成：{'；'.join(parts) or '报告没有给出可交付结论'}")
+        if missing_names:
+            print(f"  缺证据的检查：{', '.join(missing_names[:6])}")
+        print("先补齐这些检查（例如装好 PowerPoint、补上 --spec），再重跑：")
+        print(f"  {rerun_cmd}")
+        return "incomplete", 0
+    return "ok", 0
 
 
 def cmd_next(args):
@@ -781,7 +881,11 @@ def cmd_next(args):
         print(f"  python {_quote(_sibling('guide.py'))} init --out {_quote(outdir)}")
         return 0
 
-    template_id, template, brief_title = _template_info_of(brief)
+    try:
+        template_id, template, brief_title = _template_info_of(brief)
+    except (OSError, ValueError) as exc:
+        _fail(f"brief.json 无法读取或格式错误：{brief}：{exc}")
+        return 1
     if not deck and not template_id and not template:
         if not os.path.exists(candidates_json):
             query = brief_title or "商务 汇报"
@@ -812,15 +916,43 @@ def cmd_next(args):
         return 0
 
     static_only = bool(getattr(args, "static_only", False))
-    morph_work = os.path.join(outdir, "build", "morph_first")
-    morph_spec = os.path.join(morph_work, "anim_spec.json")
-    morph_inspect = os.path.join(morph_work, "inspect.json")
-    morph_deck_path = os.path.join(outdir, "deck_morph_anim.pptx")
     base_deck_path = os.path.join(outdir, "deck.pptx")
-    using_morph_first = (
-        os.path.normcase(os.path.abspath(deck)) == os.path.normcase(os.path.abspath(morph_deck_path))
-        and (os.path.exists(morph_spec) or os.path.exists(morph_inspect))
+
+    # 识别全部 3 条 morph_first.py 产物链路（默认 C-lite / --no-anim / --pure-anim）
+    workflow_modes = (
+        ("morph_first", os.path.join(outdir, "deck_morph_anim.pptx"),
+         os.path.join(outdir, "build", "morph_first"), "", True),
+        ("morph_only", os.path.join(outdir, "deck_morph.pptx"),
+         os.path.join(outdir, "build", "morph_only"), " --no-anim", True),
+        ("pure_anim", os.path.join(outdir, "deck_anim.pptx"),
+         os.path.join(outdir, "build", "pure_anim"), " --pure-anim", False),
     )
+
+    # 先检查是否“原稿 deck.pptx 已更新、但已有动效产物过期”（修复旧版不可达死代码）
+    if not static_only and os.path.exists(base_deck_path):
+        for mode_name, out_pptx, work_dir, extra_flag, _ in workflow_modes:
+            if os.path.exists(out_pptx) and _mtime(base_deck_path) > _mtime(out_pptx):
+                morph_cmd = (
+                    f"python {_quote(_sibling('morph_first.py'))} "
+                    f"--deck {_quote(base_deck_path)} --inventory {_quote(inventory)} "
+                    f"--out {_quote(out_pptx)} --work {_quote(work_dir)}{extra_flag}"
+                )
+                print(f"下一步：原稿 deck.pptx 已更新，重新执行 {mode_name} 编排与验收")
+                print(f"  {morph_cmd}")
+                return 0
+
+    matched_mode = None
+    deck_norm = os.path.normcase(os.path.abspath(deck))
+    for mode_info in workflow_modes:
+        mode_name, out_pptx, work_dir, extra_flag, needs_morph_audit = mode_info
+        if deck_norm == os.path.normcase(os.path.abspath(out_pptx)):
+            if any(os.path.exists(os.path.join(work_dir, f))
+                   for f in ("anim_spec.json", "inspect.json", "morph.json")):
+                matched_mode = mode_info
+                break
+
+    morph_audit_path = None
+    morph_audit_cmd = None
     if static_only:
         audit_cmd = (
             f"python {_quote(_sibling('inspect_deck.py'))} "
@@ -830,36 +962,46 @@ def cmd_next(args):
             print("下一步（静态交付模式）：严格校验")
             print(f"  {audit_cmd}")
             return 0
-    elif using_morph_first:
-        # 成品由 morph_first.py 产出：使用 build/morph_first 下的 spec 与 inspect 报告，
-        # 绝不对已改名 !! 的 deck_morph_anim.pptx 推荐重跑原始 motion_spec/motion_apply。
-        spec = morph_spec
-        audit = morph_inspect
+    elif matched_mode is not None:
+        mode_name, out_pptx, work_dir, extra_flag, needs_morph_audit = matched_mode
+        spec = os.path.join(work_dir, "anim_spec.json")
+        audit = os.path.join(work_dir, "inspect.json")
+        morph_plan_path = os.path.join(work_dir, "morph.json")
         morph_cmd = (
             f"python {_quote(_sibling('morph_first.py'))} "
             f"--deck {_quote(base_deck_path if os.path.exists(base_deck_path) else deck)} "
-            f"--inventory {_quote(inventory)} --out {_quote(morph_deck_path)} "
-            f"--work {_quote(morph_work)}"
-        )
-        if os.path.exists(base_deck_path) and _mtime(base_deck_path) > _mtime(morph_deck_path):
-            print("下一步：原稿 deck.pptx 已更新，重新执行 Morph 优先编排与验收")
-            print(f"  {morph_cmd}")
-            return 0
-        audit_cmd = (
-            f"python {_quote(_sibling('inspect_deck.py'))} "
-            f"--deck {_quote(deck)} --spec {_quote(spec)} --json {_quote(audit)}"
+            f"--inventory {_quote(inventory)} --out {_quote(out_pptx)} "
+            f"--work {_quote(work_dir)}{extra_flag}"
         )
         if not os.path.exists(spec):
-            print("下一步：缺少 morph_first 动效规格，重新执行 Morph 优先编排")
+            print(f"下一步：缺少 {mode_name} 动效规格，重新执行编排")
             print(f"  {morph_cmd}")
             return 0
+        mo_flag = " --morph-only" if (mode_name == "morph_only" or _spec_is_morph_only(spec)) else ""
+        audit_cmd = (
+            f"python {_quote(_sibling('inspect_deck.py'))} "
+            f"--deck {_quote(deck)} --spec {_quote(spec)}{mo_flag} --json {_quote(audit)}"
+        )
         if not os.path.exists(audit) or _mtime(deck) > _mtime(audit):
-            print("下一步：严格校验（Morph 优先成品）")
+            print(f"下一步：严格校验（{mode_name} 成品）")
             print(f"  {audit_cmd}")
             return 0
+        if needs_morph_audit:
+            morph_audit_path = os.path.join(work_dir, "morph_audit.json")
+            morph_audit_cmd = (
+                f"python {_quote(_sibling('morph_audit.py'))} "
+                f"--plan {_quote(morph_plan_path)} --inspect {_quote(audit)} "
+                f"--json {_quote(morph_audit_path)}"
+            )
+            if not os.path.exists(morph_audit_path) or _mtime(deck) > _mtime(morph_audit_path):
+                print("下一步：Morph 专项验收")
+                print(f"  {morph_audit_cmd}")
+                return 0
     else:
+        morph_work = os.path.join(outdir, "build", "morph_first")
+        morph_deck_path = os.path.join(outdir, "deck_morph_anim.pptx")
         if not os.path.exists(spec) and not _has_animations(deck):
-            print("下一步（默认推荐 · Morph 优先动效与验收）：")
+            print("下一步（默认推荐 · Morph 优先动效与验收；先向用户确认模式）：")
             print(
                 f"  python {_quote(_sibling('morph_first.py'))} "
                 f"--deck {_quote(deck)} --inventory {_quote(inventory)} "
@@ -877,89 +1019,26 @@ def cmd_next(args):
             print(f"  python {_quote(_sibling('motion_apply.py'))} --deck {_quote(deck)} --spec {_quote(spec)}")
             return 0
 
+        mo_flag = " --morph-only" if _spec_is_morph_only(spec) else ""
+        audit_cmd = (
+            f"python {_quote(_sibling('inspect_deck.py'))} "
+            f"--deck {_quote(deck)} --spec {_quote(spec)}{mo_flag} --json {_quote(audit)}"
+        )
         if not os.path.exists(audit) or _mtime(deck) > _mtime(audit):
             print("下一步：严格校验")
-            print(f"  python {_quote(_sibling('inspect_deck.py'))} --deck {_quote(deck)} --spec {_quote(spec)} --json {_quote(audit)}")
+            print(f"  {audit_cmd}")
             return 0
 
-        audit_cmd = (f"python {_quote(_sibling('inspect_deck.py'))} "
-                     f"--deck {_quote(deck)} --spec {_quote(spec)} "
-                     f"--json {_quote(audit)}")
-    try:
-        with open(audit, "r", encoding="utf-8") as fh:
-            report = json.load(fh)
-    except (OSError, ValueError) as exc:
-        # F15：audit.json 读取/解析失败 = FAIL，绝不能当成 failed=0 继续放行
-        _fail(f"校验报告读不了：{audit}：{exc}")
-        print("下一步：重新跑严格校验，覆盖这份 audit.json")
-        print(f"  {audit_cmd}")
-        return 1
-    if not isinstance(report, dict):
-        _fail(f"校验报告格式不对：顶层应为 JSON 对象，得到 {type(report).__name__}")
-        print("下一步：重新跑严格校验，覆盖这份 audit.json")
-        print(f"  {audit_cmd}")
-        return 1
-    try:
-        failed = _report_count(report, "failed")
-        incomplete = _report_count(report, "incomplete")
-    except ValueError as exc:
-        _fail(f"校验报告字段畸形：{exc}")
-        print("下一步：重新跑严格校验，覆盖这份 audit.json")
-        print(f"  {audit_cmd}")
-        return 1
-    deliverable = report.get("deliverable")
-    if deliverable is not None and not isinstance(deliverable, bool):
-        _fail(f"校验报告字段畸形：deliverable 应为布尔值，得到 {deliverable!r}")
-        print("下一步：重新跑严格校验，覆盖这份 audit.json")
-        print(f"  {audit_cmd}")
-        return 1
-    skipped = report.get("skipped") or []
-    if not isinstance(skipped, list):
-        _fail(f"校验报告字段畸形：skipped 应为列表，得到 {skipped!r}")
-        print("下一步：重新跑严格校验，覆盖这份 audit.json")
-        print(f"  {audit_cmd}")
-        return 1
+    state, rc = _validate_report_file(audit, "校验报告", audit_cmd, static_only=static_only)
+    if state != "ok":
+        return rc
 
-    if failed > 0:
-        failed_names = [str(c.get("name", "?"))
-                        for c in report.get("checks", [])
-                        if isinstance(c, dict) and _check_status(c) == FAIL]
-        print(f"校验还有 {failed} 项失败：{', '.join(failed_names) or '见 audit.json'}")
-        print("修好后重跑：")
-        print(f"  {audit_cmd}")
-        # audit 已明确 FAIL：next 也是失败路径，退出码必须非零（契约 §0.3）。
-        return 1
-
-    # 红线 6 / 踩坑 §38：非 --static-only 模式下，绝不把 staticOnly=true 的静态审计当完整动效验收放行
-    if not static_only and report.get("staticOnly") is True:
-        print("校验报告来自 --static-only 静态交付模式，未覆盖动效与 COM 校验。")
-        print("若需完整动效交付，请补跑全量校验（或显式传 --static-only 继续静态流程）：")
-        print(f"  {audit_cmd}")
-        return 0
-
-    # F16：继续条件 = failed==0 且 incomplete==0（或 deliverable==true）；
-    # skipped 非空也说明有检查没执行，不能宣告流程跑完。
-    complete = (incomplete == 0 and not skipped)
-    if deliverable is not None:
-        complete = complete and deliverable
-    if not complete:
-        missing_names = [str(c.get("name", "?"))
-                         for c in report.get("checks", [])
-                         if isinstance(c, dict)
-                         and _check_status(c) == INCOMPLETE]
-        parts = []
-        if incomplete:
-            parts.append(f"{incomplete} 项未完成（INCOMPLETE）")
-        if skipped:
-            parts.append("跳过 " + ", ".join(str(item) for item in skipped))
-        if deliverable is False:
-            parts.append("deliverable=false")
-        print(f"校验还没完成：{'；'.join(parts) or '报告没有给出可交付结论'}")
-        if missing_names:
-            print(f"  缺证据的检查：{', '.join(missing_names[:6])}")
-        print("先补齐这些检查（例如装好 PowerPoint、补上 --spec），再重跑：")
-        print(f"  {audit_cmd}")
-        return 0
+    if morph_audit_path and morph_audit_cmd:
+        m_state, m_rc = _validate_report_file(
+            morph_audit_path, "Morph 验收报告", morph_audit_cmd, static_only=False
+        )
+        if m_state != "ok":
+            return m_rc
 
     shots = glob.glob(os.path.join(qa, "slide-*.png"))
     if not shots or _mtime(deck) > max(_mtime(p) for p in shots):
@@ -1003,6 +1082,7 @@ def main(argv=None):
     p = sub.add_parser("demo", help="用内置示例跑通全链路")
     p.add_argument("--out", default="out/demo")
     p.add_argument("--static-only", action="store_true", help="跨平台静态交付模式（跳过动画写入，COM 记 EXEMPT）")
+    p.add_argument("--pure-anim", action="store_true", help="纯动画无 Morph 演示模式（默认跑 Morph 优先 C-lite）")
     p.set_defaults(func=cmd_demo)
 
     p = sub.add_parser("init", help="生成一份起点简报")

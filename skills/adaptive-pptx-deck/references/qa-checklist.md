@@ -176,6 +176,6 @@
 - [ ] 最终 `.pptx`
 - [ ] `build/anim_spec.json`（可复现动效）
 - [ ] `build/deck_shapes.json`（形状清单）
-- [ ] `<成稿>.pre-anim.pptx`（改动前备份，与成稿同目录）
+- [ ] `<成稿>.pre-anim.pptx` 或 `<成稿>.pre-morph.pptx`（按所选动效模式保留改动前备份）
 - [ ] 默认 Morph 流程：`build/morph_first/morph.json`、同步后的 `anim_spec.json` 与 `morph_audit.json`
 - [ ] 若用了照片：`credits.json`
