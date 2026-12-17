@@ -53,6 +53,7 @@ _SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import net_utils  # noqa: E402
 import safeio  # noqa: E402
 
 API = "https://commons.wikimedia.org/w/api.php"
@@ -61,20 +62,22 @@ UA = "AdaptiveDeck/1.0 (slide deck; local use)"
 # 许可证名后紧跟的 -NC / -ND（含 "CC BY -NC 4.0" 这种带空格的写法）一律拒绝。
 DEFAULT_LICENSES = r"(cc0|public domain|cc[- ]by(?:-sa)?(?![-\s]*[a-z]))"
 BAD_TITLE = re.compile(r"(logo|icon|map|diagram|chart|flag|coat of arms)", re.I)
+SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 MAX_GSR = 50  # 单次检索请求最多取多少条，超出用 gsroffset 分页
+MAX_API_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_BYTES = 40 * 1024 * 1024
 
 
 def api(params, tries=3):
     url = API + "?" + urllib.parse.urlencode(params)
-    for attempt in range(tries):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=40) as resp:
-                return json.load(resp)
-        except Exception:
-            if attempt == tries - 1:
-                raise
-            time.sleep(4 + attempt * 4)
+    raw = net_utils.safe_http_get(
+        url,
+        headers={"User-Agent": UA},
+        timeout=40,
+        max_bytes=MAX_API_BYTES,
+        retries=max(0, int(tries) - 1),
+    )
+    return json.loads(raw.decode("utf-8", "replace"))
 
 
 def strip_tags(text):
@@ -113,28 +116,40 @@ def search(query, limit=12, min_width=1920):
 
 
 def download(url, dest, tries=4):
-    """下载到 dest；429、5xx、连接错误与超时都按退避重试，非重试类 HTTP 错误直接抛出。"""
-    for attempt in range(tries):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                blob = resp.read()
-            with open(dest, "wb") as fh:
-                fh.write(blob)
-            time.sleep(1.2)
-            return
-        except urllib.error.HTTPError as exc:
-            retryable = exc.code == 429 or 500 <= exc.code < 600
-            if not retryable or attempt == tries - 1:
-                raise
-            if exc.code == 429:
-                time.sleep(6 + attempt * 6)
-            else:
-                time.sleep(3 + attempt * 3)
-        except Exception:
-            if attempt == tries - 1:
-                raise
-            time.sleep(3)
+    """下载到 dest（带 SSRF / 体积上限 / 429 与 5xx 退避重试）。"""
+    net_utils.safe_http_download(
+        url,
+        dest,
+        headers={"User-Agent": UA},
+        timeout=90,
+        max_bytes=MAX_IMAGE_BYTES,
+        retries=max(0, int(tries) - 1),
+    )
+    time.sleep(0.4)
+
+
+def _save_as_jpeg(src_path: str, dest_path: str) -> None:
+    """确认 src_path 为有效图片；非 JPEG（如 WebP/PNG）转码为 RGB JPEG 再原子落盘。"""
+    with Image.open(src_path) as im:
+        fmt = (im.format or "").upper()
+        if fmt == "JPEG" and im.mode == "RGB":
+            im.load()
+            is_ready_jpg = True
+        else:
+            rgb = im.convert("RGB")
+            tmp_jpg = dest_path + ".enc.jpg"
+            try:
+                rgb.save(tmp_jpg, "JPEG", quality=92, optimize=True)
+                os.replace(tmp_jpg, dest_path)
+            finally:
+                if os.path.exists(tmp_jpg):
+                    _safe_remove(tmp_jpg)
+            rgb.close()
+            is_ready_jpg = False
+    if is_ready_jpg:
+        os.replace(src_path, dest_path)
+    elif os.path.exists(src_path) and os.path.abspath(src_path) != os.path.abspath(dest_path):
+        _safe_remove(src_path)
 
 
 def _image_ok(path):
@@ -187,19 +202,25 @@ def _sheet(items, out, cols, cell, crop_ratio=None):
         cx, cy = (i % cols) * cell[0], (i // cols) * (cell[1] + 26)
         path = it.get("file") or ""
         try:
-            im = Image.open(path).convert("RGB")
+            with Image.open(path) as raw_im:
+                im = raw_im.convert("RGB")
             if crop_ratio:
                 ir = im.width / im.height
                 if ir > crop_ratio:
                     nw = int(round(im.height * crop_ratio))
                     left = int((im.width - nw) * 0.5)
-                    im = im.crop((left, 0, left + nw, im.height))
+                    cropped = im.crop((left, 0, left + nw, im.height))
+                    im.close()
+                    im = cropped
                 else:
                     nh = int(round(im.width / crop_ratio))
                     top = int((im.height - nh) * 0.5)
-                    im = im.crop((0, top, im.width, top + nh))
+                    cropped = im.crop((0, top, im.width, top + nh))
+                    im.close()
+                    im = cropped
             im.thumbnail((cell[0] - 8, cell[1] - 8), Image.LANCZOS)
             sheet.paste(im, (cx + (cell[0] - im.width) // 2, cy + (cell[1] - im.height) // 2))
+            im.close()
         except Exception as exc:  # PIL / 文件系统边界：记录后降级为错误占位
             failures.append(f"第 {i + 1} 张 {path or '(无路径)'}：{type(exc).__name__}: {exc}")
             draw.line([(cx + 4, cy + 4), (cx + cell[0] - 4, cy + cell[1] - 4)],
@@ -485,30 +506,40 @@ def _orientation_for_ratio(ratio):
     return "landscape"
 
 
+def _min_h_for_ratio(min_w, ratio):
+    return min(min_w * 0.6, max(480.0, min_w / max(1.6, float(ratio)))) if (ratio and ratio > 1.7) else (min_w * 0.6)
+
+
 def _provider_unsplash(queries, top, min_w, *, ratio=None, **_kw):
     key = os.environ.get("UNSPLASH_ACCESS_KEY", "").strip()
     if not key:
         print("  [warn] unsplash provider 需要环境变量 UNSPLASH_ACCESS_KEY，已跳过", file=sys.stderr)
         return []
     orient = _orientation_for_ratio(ratio)
-    picked = []
+    min_h = _min_h_for_ratio(min_w, ratio)
+    picked, seen_ids = [], set()
     for q in queries:
         url = "https://api.unsplash.com/search/photos?" + urllib.parse.urlencode({
-            "query": q, "per_page": min(30, top), "orientation": orient,
-        })
-        req = urllib.request.Request(url, headers={
-            "Authorization": f"Client-ID {key}",
-            "User-Agent": UA,
+            "query": q, "per_page": min(30, max(top * 2, top)), "orientation": orient,
         })
         try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                data = json.load(resp)
+            raw = net_utils.safe_http_get(
+                url,
+                headers={"Authorization": f"Client-ID {key}", "User-Agent": UA},
+                timeout=25,
+                max_bytes=MAX_API_BYTES,
+                retries=2,
+            )
+            data = json.loads(raw.decode("utf-8", "replace"))
         except Exception as exc:
             print(f"  [warn] unsplash 检索失败：{exc}", file=sys.stderr)
             continue
         for item in data.get("results") or []:
+            pid = str(item.get("id") or "")
+            if pid and pid in seen_ids:
+                continue
             w, h = int(item.get("width") or 0), int(item.get("height") or 0)
-            if w < min_w:
+            if w < min_w or h < min_h:
                 continue
             urls = item.get("urls") or {}
             raw_u = urls.get("raw")
@@ -519,6 +550,8 @@ def _provider_unsplash(queries, top, min_w, *, ratio=None, **_kw):
                 img_url = urls.get("full") or urls.get("regular")
             if not img_url:
                 continue
+            if pid:
+                seen_ids.add(pid)
             user = item.get("user") or {}
             picked.append({
                 "title": (item.get("alt_description") or item.get("description") or item.get("id") or "Unsplash")[:80],
@@ -543,26 +576,37 @@ def _provider_pexels(queries, top, min_w, *, ratio=None, **_kw):
         print("  [warn] pexels provider 需要环境变量 PEXELS_API_KEY，已跳过", file=sys.stderr)
         return []
     orient = "square" if _orientation_for_ratio(ratio) == "squarish" else _orientation_for_ratio(ratio)
-    picked = []
+    min_h = _min_h_for_ratio(min_w, ratio)
+    picked, seen_ids = [], set()
     for q in queries:
         url = "https://api.pexels.com/v1/search?" + urllib.parse.urlencode({
-            "query": q, "per_page": min(30, top), "orientation": orient,
+            "query": q, "per_page": min(30, max(top * 2, top)), "orientation": orient,
         })
-        req = urllib.request.Request(url, headers={"Authorization": key, "User-Agent": UA})
         try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                data = json.load(resp)
+            raw = net_utils.safe_http_get(
+                url,
+                headers={"Authorization": key, "User-Agent": UA},
+                timeout=25,
+                max_bytes=MAX_API_BYTES,
+                retries=2,
+            )
+            data = json.loads(raw.decode("utf-8", "replace"))
         except Exception as exc:
             print(f"  [warn] pexels 检索失败：{exc}", file=sys.stderr)
             continue
         for item in data.get("photos") or []:
+            pid = str(item.get("id") or "")
+            if pid and pid in seen_ids:
+                continue
             w, h = int(item.get("width") or 0), int(item.get("height") or 0)
-            if w < min_w:
+            if w < min_w or h < min_h:
                 continue
             src = item.get("src") or {}
             img_url = src.get("original") if min_w > 1800 else (src.get("large2x") or src.get("original") or src.get("large"))
             if not img_url:
                 continue
+            if pid:
+                seen_ids.add(pid)
             picked.append({
                 "title": (item.get("alt") or f"Pexels {item.get('id')}")[:80],
                 "w": w, "h": h,
@@ -690,8 +734,13 @@ def write_credits(credits_path, records):
 def run_slot(slot, raw_root, top, lic_re, min_w, tag, force,
              provider="wikimedia", local_dir=None, manifest=None):
     sid = str(slot.get("id") or "").strip()
-    if not sid or "/" in sid or "\\" in sid or ".." in sid:
-        reason = f"slot id 非法：{slot.get('id')!r}"
+    if not sid or sid in (".", "..") or not SAFE_SEGMENT_RE.fullmatch(sid):
+        reason = f"slot id 非法（仅允许 A-Za-z0-9._-）：{slot.get('id')!r}"
+        print(f"[fail] {reason}", file=sys.stderr)
+        return SlotCandidates(complete=False, problems=[reason]), "", ""
+    tag_clean = str(tag or "").strip()
+    if tag_clean and (tag_clean in (".", "..") or not SAFE_SEGMENT_RE.fullmatch(tag_clean)):
+        reason = f"--tag 非法（仅允许 A-Za-z0-9._-）：{tag!r}"
         print(f"[fail] {reason}", file=sys.stderr)
         return SlotCandidates(complete=False, problems=[reason]), "", ""
     rect, rect_err = _valid_rect(slot)
@@ -704,7 +753,14 @@ def run_slot(slot, raw_root, top, lic_re, min_w, tag, force,
         print(f"[fail] {reason}", file=sys.stderr)
         return SlotCandidates(complete=False, problems=[reason]), "", ""
 
-    out_dir = os.path.join(raw_root, sid, tag) if tag else os.path.join(raw_root, sid)
+    abs_raw_root = os.path.abspath(raw_root)
+    out_dir = os.path.abspath(
+        os.path.join(abs_raw_root, sid, tag_clean) if tag_clean else os.path.join(abs_raw_root, sid)
+    )
+    if os.path.commonpath([abs_raw_root, out_dir]) != abs_raw_root:
+        reason = f"输出目录越界：{out_dir}"
+        print(f"[fail] {reason}", file=sys.stderr)
+        return SlotCandidates(complete=False, problems=[reason]), "", ""
     os.makedirs(out_dir, exist_ok=True)
     cache = os.path.join(out_dir, "candidates.json")
     params = _cache_params(slot, top, lic_re, min_w, rect,
@@ -749,7 +805,7 @@ def run_slot(slot, raw_root, top, lic_re, min_w, tag, force,
                         download(it["url"], tmp)
                     if not _image_ok(tmp):
                         raise ValueError("下载内容不是有效图片")
-                    os.replace(tmp, dest)
+                    _save_as_jpeg(tmp, dest)
                 entry = dict(it)
                 entry["file"] = dest
                 items.append(entry)

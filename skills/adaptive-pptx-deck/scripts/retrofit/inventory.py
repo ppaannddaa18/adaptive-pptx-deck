@@ -45,12 +45,16 @@ CANON = {"bg", "title", "title2", "kicker", "num", "rule", "note", "sub",
          "link", "dot", "page"}
 
 
-def box(sh):
+def box(sh, warnings=None):
     try:
         left, top, width, height = sh.left, sh.top, sh.width, sh.height
     except (AttributeError, TypeError):
+        if warnings is not None:
+            warnings.append(f"形状 {getattr(sh, 'name', '?')!r} 缺少几何信息（无 <a:xfrm>），按 0×0 处理")
         return (0.0, 0.0, 0.0, 0.0)
     if left is None or top is None or width is None or height is None:
+        if warnings is not None:
+            warnings.append(f"形状 {getattr(sh, 'name', '?')!r} 几何字段为空，按 0×0 处理")
         return (0.0, 0.0, 0.0, 0.0)
     return left / EMU, top / EMU, width / EMU, height / EMU
 
@@ -410,9 +414,9 @@ def _subtitle_set(cands, boxes, fss, shapes, title_bottom, H, W):
     return out
 
 
-def classify_all(slide, W, H):
+def classify_all(slide, W, H, warnings=None):
     shapes = list(slide.shapes)
-    boxes = [box(s) for s in shapes]
+    boxes = [box(s, warnings=warnings) for s in shapes]
     area = W * H
     hidden = covered_by_opaque(shapes, boxes, area)
     texts = [text_of(s) for s in shapes]
@@ -650,10 +654,10 @@ def _run(args):
         with open(args.archetypes, encoding="utf-8-sig") as fh:
             overrides = {int(k): v for k, v in json.load(fh).items()}
 
-    slides_out, brief_pages = [], []
+    slides_out, brief_pages, inv_warnings = [], [], []
     total = len(prs.slides)
     for page, slide in enumerate(prs.slides, 1):
-        shapes, boxes, roles = classify_all(slide, W, H)
+        shapes, boxes, roles = classify_all(slide, W, H, warnings=inv_warnings)
         containers = [i for i, (r, _, _) in enumerate(roles) if r == "r"]
         unit_names = {}
         for i, (role, comp, kind) in enumerate(roles):
@@ -688,8 +692,9 @@ def _run(args):
             n = counters[f"{role}_{comp}"]
             seq += 1
             old = sh.name or ""
-            keep_pic = _keep_picture_name(sh, role, old, used)
-            if keep_pic:
+            keep_morph = bool(old.startswith("!") and old not in used)
+            keep_pic = (not keep_morph) and _keep_picture_name(sh, role, old, used)
+            if keep_morph or keep_pic:
                 name = old
             elif comp == "page":
                 name = "p_page" if page == 1 else f"p_page{page}"
@@ -697,11 +702,13 @@ def _run(args):
                 name = f"{role}_{comp}"
             else:
                 name = f"{role}_{comp}{seq}"
-            if not keep_pic:
+            if not (keep_morph or keep_pic):
+                bump = seq
                 while name in used:
-                    name += "x"
+                    bump += 1
+                    name = f"{role}_{comp}{bump}"
             used.add(name)
-            if sh.shape_type == MSO_SHAPE_TYPE.PICTURE and not keep_pic \
+            if sh.shape_type == MSO_SHAPE_TYPE.PICTURE and not (keep_morph or keep_pic) \
                     and re.fullmatch(r"[ac]_[a-z]+\d*", old or ""):
                 print(f"[warn] 图片名与角色不一致：{old} → {name}")
             sh.name = name
@@ -724,12 +731,15 @@ def _run(args):
         brief_pages.append({"archetype": arch})
 
     # 契约 §1.1：几何是英寸、页面尺寸是点、area 是无量纲比例，必须如实声明（F64）。
+    # 显式输出 warnings / degraded（扫描器本身不代表构建降级，degraded=False）。
     inv = {
         "formatVersion": units.FORMAT_VERSION,
         "geometryUnit": "in",
         "producer": "retrofit/inventory",
         "widthPt": width_pt,
         "heightPt": height_pt,
+        "warnings": inv_warnings,
+        "degraded": False,
         "slides": slides_out,
     }
     brief = {"pages": brief_pages}

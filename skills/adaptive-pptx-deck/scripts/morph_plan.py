@@ -50,6 +50,7 @@ from pptx.enum.shapes import MSO_CONNECTOR
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.util import Inches, Pt
 
+import ooxml_utils  # noqa: E402
 import safeio  # noqa: E402  （需要先把自己所在目录加入 sys.path）
 
 EMU = 914400
@@ -168,15 +169,8 @@ def overlap(a, b):
     return max(0.0, w) * max(0.0, h)
 
 
-def font_max(sh):
-    best = 0.0
-    if not sh.has_text_frame:
-        return best
-    for par in sh.text_frame.paragraphs:
-        for run in par.runs:
-            if run.font.size:
-                best = max(best, run.font.size.pt)
-    return best
+def font_max(sh, prs=None):
+    return ooxml_utils.font_max(sh, prs=prs)
 
 
 def text_of(sh):
@@ -367,7 +361,7 @@ def _picture_identity(sh):
 def photo_pages(prs):
     """整幅照片页：铺满整页、且这张图全篇只出现一两次（模板底图会出现很多次）。"""
     seen = {}
-    for slide in prs.slides:
+    for page_no, slide in enumerate(prs.slides, 1):
         for sh in slide.shapes:
             if sh.shape_type != 13:
                 continue
@@ -382,12 +376,11 @@ def photo_pages(prs):
                 _warn(f"图片 {sh.name!r} 读不出内容也定位不到图片部件，"
                       "已跳过整幅照片判定")
                 continue
-            seen.setdefault(key, []).append(slide)
+            seen.setdefault(key, []).append(page_no)
     pages = set()
-    for key, slides in seen.items():
-        if len(slides) <= 2:
-            for s in slides:
-                pages.add(prs.slides.index(s) + 1)
+    for key, page_nos in seen.items():
+        if len(page_nos) <= 2:
+            pages.update(page_nos)
     return pages
 
 
@@ -580,11 +573,12 @@ def add_rail(prs, color):
     return changed
 
 
-def preflight(plan, prs):
+def preflight(plan, prs, photo=None):
     """生成阶段的计划自检：不需要改名/写切换就能判的那几条。"""
     total = len(prs.slides)
     problems = []
-    photo = photo_pages(prs)
+    if photo is None:
+        photo = photo_pages(prs)
 
     for track in plan["tracks"]:
         pages = sorted(int(k) for k in track["members"])
@@ -793,8 +787,8 @@ def _run(args) -> int:
 
     # 主块
     segments = []
+    photo = photo_pages(prs)
     if not args.no_hero:
-        photo = photo_pages(prs)
         current = []
         for page in range(1, total + 1):
             pick, tier = (None, None) if page in photo else hero_candidates(prs, page)
@@ -888,7 +882,7 @@ def _run(args) -> int:
 
     # 自检必须在写计划、存 deck 之前：失败时不能留下半成品
     if not args.no_auto_audit:
-        problems = preflight(plan, prs)
+        problems = preflight(plan, prs, photo=photo)
         if problems:
             plan["warnings"] = list(WARNINGS)
             try:

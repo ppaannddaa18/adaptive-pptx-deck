@@ -32,14 +32,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import ooxml_utils  # noqa: E402
 import safeio  # noqa: E402  —— scripts 目录下的写入安全库（契约 §2/§3）
 
 MORPH_EFFECT = 3954
-DIRECTIONAL = {2, 12, 16, 17, 22}
-EFFECT_NAMES = {
-    1: "Appear", 2: "Fly", 9: "Dissolve", 10: "Fade", 12: "Peek", 16: "Split",
-    17: "Stretch", 22: "Wipe", 23: "Zoom", 30: "Float", 31: "GrowAndTurn", 34: "RiseUp",
-}
+DIRECTIONAL = ooxml_utils.DIRECTIONAL_EFFECTS
+EFFECT_NAMES = ooxml_utils.EFFECT_NAMES
 
 
 def load_json(path):
@@ -98,11 +96,13 @@ def _iter_shapes(shapes):
             yield from _iter_shapes(shape.shapes)
 
 
-def _pic_to_sp(pic):
+def _pic_to_sp(pic, *, fallback_box=None):
     """把 <p:pic> 变成同尺寸、同图片填充的 <p:sp>；不改关系 ID，不改渲染。
 
     除 xfrm/blipFill 外，图片自带的描边与阴影/发光（a:ln、a:effectLst）、3D 也一并搬过去。
     只搬 xfrm + blipFill 会丢效果，而且差异面积小，render_qa 的 0.1% 阈值未必能发现。
+    若原图片为继承版式几何的占位符（缺少显式 a:xfrm），用 ``fallback_box`` 显式物化
+    ``<a:xfrm>``，避免脱去占位符身份后退化为 0×0。
     """
     nv = pic.find(qn("p:nvPicPr"))
     cnv = nv.find(qn("p:cNvPr"))
@@ -126,6 +126,15 @@ def _pic_to_sp(pic):
     xfrm = sp_pr.find(qn("a:xfrm")) if sp_pr is not None else None
     if xfrm is not None:
         sp_pr_new.append(copy.deepcopy(xfrm))
+    elif fallback_box is not None:
+        left_emu, top_emu, width_emu, height_emu = fallback_box
+        xfrm_el = etree.SubElement(sp_pr_new, qn("a:xfrm"))
+        off = etree.SubElement(xfrm_el, qn("a:off"))
+        off.set("x", str(int(left_emu)))
+        off.set("y", str(int(top_emu)))
+        ext = etree.SubElement(xfrm_el, qn("a:ext"))
+        ext.set("cx", str(max(1, int(width_emu))))
+        ext.set("cy", str(max(1, int(height_emu))))
     # 完整继承原 <p:pic> 的裁剪遮罩几何（ellipse / roundRect / custGeom），避免异形图变尖角矩形
     orig_geom = None
     if sp_pr is not None:
@@ -279,7 +288,13 @@ def _rename_and_convert(deck, plan):
                     )
                 if (track.get("convert_pictures", True)
                         and shape._element.tag == qn("p:pic")):
-                    sp = _pic_to_sp(shape._element)
+                    fallback_box = None
+                    try:
+                        if all(v is not None for v in (shape.left, shape.top, shape.width, shape.height)):
+                            fallback_box = (shape.left, shape.top, shape.width, shape.height)
+                    except Exception:
+                        fallback_box = None
+                    sp = _pic_to_sp(shape._element, fallback_box=fallback_box)
                     shape._element.getparent().replace(shape._element, sp)
                     converted += 1
 
@@ -296,33 +311,41 @@ def _rename_and_convert(deck, plan):
     return renamed, converted
 
 
-def _apply_com(deck, plan):
-    import com_utils
-
+def _apply_com_on_pres(
+    pres,
+    plan,
+    *,
+    skip_add_entrances: bool = False,
+    clear_other_entrances: bool = False,
+    delay_overrides: dict[tuple[int, str], int] | None = None,
+):
+    """在已打开的 PowerPoint 演示文稿对象上写入 Morph 切换与轨道入场调整。"""
     track_names = {track["name"] for track in plan["tracks"]}
     morph_slides = [int(x) for x in plan["slides"]]
     duration = float(plan.get("duration", 1.0))
     added = set()
     warnings = []
+    delay_overrides = delay_overrides or {}
 
-    app, had_open = com_utils.acquire_powerpoint()
-    pres = None
-    try:
-        pres = app.Presentations.Open(os.path.abspath(deck), WithWindow=False, ReadOnly=False)
+    slide_count = pres.Slides.Count
+    bad = [index for index in morph_slides if not 1 <= index <= slide_count]
+    if bad:
+        raise RuntimeError(f"plan.slides 超出范围：{bad}（文件共 {slide_count} 页）")
 
-        slide_count = pres.Slides.Count
-        bad = [index for index in morph_slides if not 1 <= index <= slide_count]
-        if bad:
-            raise RuntimeError(f"plan.slides 超出范围：{bad}（文件共 {slide_count} 页）")
+    if clear_other_entrances:
+        for index in range(1, slide_count + 1):
+            seq = pres.Slides(index).TimeLine.MainSequence
+            while seq.Count:
+                seq.Item(seq.Count).Delete()
+    elif plan.get("remove_entrances", True):
+        for index in morph_slides:
+            seq = pres.Slides(index).TimeLine.MainSequence
+            for position in range(seq.Count, 0, -1):
+                effect = seq.Item(position)
+                if str(effect.Shape.Name) in track_names:
+                    effect.Delete()
 
-        if plan.get("remove_entrances", True):
-            for index in morph_slides:
-                seq = pres.Slides(index).TimeLine.MainSequence
-                for position in range(seq.Count, 0, -1):
-                    effect = seq.Item(position)
-                    if str(effect.Shape.Name) in track_names:
-                        effect.Delete()
-
+    if not skip_add_entrances:
         for item in plan.get("add_entrances", []):
             index = int(item["slide"])
             name = str(item["shape"])
@@ -344,9 +367,7 @@ def _apply_com(deck, plan):
             effect = seq.AddEffect(shape, int(item["effectId"]), 0, 2, -1)
             direction = item.get("direction")
             if direction and int(item["effectId"]) in DIRECTIONAL:
-                # F25：PowerPoint 可能静默忽略 Direction 写入（方向枚举不匹配、
-                # 效果不支持该方向等）。必须写后读回，读回不一致就整体失败，
-                # 不能让 spec 记录一个 deck 上没有生效的方向。
+                # F25：PowerPoint 可能静默忽略 Direction 写入，写后必须读回验证。
                 expected = int(direction)
                 try:
                     effect.EffectParameters.Direction = expected
@@ -364,47 +385,54 @@ def _apply_com(deck, plan):
                     raise RuntimeError(
                         f"{index}:{name} 方向写入未生效：expect={expected} "
                         f"got={got_direction}")
-            effect.Timing.Duration = float(item["durationMs"]) / 1000.0
-            effect.Timing.TriggerDelayTime = float(item["delayMs"]) / 1000.0
+            eff_delay_ms = int(delay_overrides.get((index, name), item["delayMs"]))
+            eff_dur_ms = int(item["durationMs"])
+            effect.Timing.Duration = float(eff_dur_ms) / 1000.0
+            effect.Timing.TriggerDelayTime = float(eff_delay_ms) / 1000.0
             got_type = int(effect.EffectType)
             got_dur = int(round(effect.Timing.Duration * 1000))
             got_delay = int(round(effect.Timing.TriggerDelayTime * 1000))
             if got_type != int(item["effectId"]):
                 raise RuntimeError(f"{index}:{name} 效果类型被改成 {got_type}")
-            if abs(got_dur - int(item["durationMs"])) > 20 or abs(got_delay - int(item["delayMs"])) > 20:
+            if abs(got_dur - eff_dur_ms) > 20 or abs(got_delay - eff_delay_ms) > 20:
                 raise RuntimeError(
                     f"{index}:{name} 时长/延迟未生效：{got_dur}/{got_delay}"
                 )
             added.add((index, name))
 
-        for index in morph_slides:
-            transition = pres.Slides(index).SlideShowTransition
-            transition.EntryEffect = MORPH_EFFECT
-            transition.Duration = duration
-            if int(transition.EntryEffect) != MORPH_EFFECT:
-                raise RuntimeError(f"第 {index} 页平滑切换写入失败")
-            if abs(float(transition.Duration) - duration) > 0.05:
-                raise RuntimeError(f"第 {index} 页切换时长写入失败")
+    for index in morph_slides:
+        transition = pres.Slides(index).SlideShowTransition
+        transition.EntryEffect = MORPH_EFFECT
+        transition.Duration = duration
+        if int(transition.EntryEffect) != MORPH_EFFECT:
+            raise RuntimeError(f"第 {index} 页平滑切换写入失败")
+        if abs(float(transition.Duration) - duration) > 0.05:
+            raise RuntimeError(f"第 {index} 页切换时长写入失败")
 
+    return added, warnings
+
+
+def _apply_com(
+    deck,
+    plan,
+    *,
+    skip_add_entrances: bool = False,
+    clear_other_entrances: bool = False,
+    delay_overrides: dict[tuple[int, str], int] | None = None,
+):
+    import com_utils
+
+    with com_utils.PowerPointSession() as session:
+        pres = session.open_presentation(os.path.abspath(deck), read_only=False, with_window=False)
+        added, warnings = _apply_com_on_pres(
+            pres,
+            plan,
+            skip_add_entrances=skip_add_entrances,
+            clear_other_entrances=clear_other_entrances,
+            delay_overrides=delay_overrides,
+        )
         pres.Save()
-        pres.Close()
-        pres = None
-        com_utils.safe_quit_powerpoint(app, had_open)
-        app = None
-    except Exception:
-        try:
-            if pres is not None:
-                pres.Close()
-        except Exception as cleanup_exc:
-            # 清理失败不覆盖原始错误，但必须留痕（契约 §5.1.1 禁止静默吞掉）。
-            print(f"[warn] 关闭 PowerPoint 演示文稿失败：{cleanup_exc}（原错误继续抛出）")
-        try:
-            if app is not None:
-                com_utils.safe_quit_powerpoint(app, had_open)
-        except Exception as cleanup_exc:
-            print(f"[warn] 退出 PowerPoint 失败：{cleanup_exc}（原错误继续抛出）")
-        raise
-
+        session.close_presentation(pres)
     return added, warnings
 
 
@@ -512,7 +540,6 @@ def _sync_spec(plan, spec_path):
                 "effectId": effect_id,
                 "durationMs": int(item["durationMs"]),
                 "delayMs": eff_delay,
-                "triggerDelayMs": eff_delay,
                 "direction": item.get("direction"),
                 "role": "morph-entry",
                 "reason": "链起点补入场，避免以终态直接出现",
@@ -760,18 +787,27 @@ def _run(args):
     shutil.copy2(deck, work)
     try:
         renamed, converted = _rename_and_convert(work, plan)
-        added, warnings = _apply_com(work, plan)
+        delay_overrides = {}
+        if spec_data is not None:
+            for sl in spec_data.get("slides", []):
+                pno = int(sl.get("slide", sl.get("index", 0)))
+                for eff in sl.get("effects", []):
+                    if eff.get("role") == "morph-entry" and eff.get("delayMs") is not None:
+                        nm = eff.get("shape", eff.get("name"))
+                        if nm:
+                            delay_overrides[(pno, str(nm))] = int(eff["delayMs"])
+        added, warnings = _apply_com(work, plan, delay_overrides=delay_overrides)
         print(f"[ok] 改名 {renamed} 个，图片换壳 {converted} 个，切换 {len(plan['slides'])} 页")
         for warning in warnings:
             print(f"[warn] {warning}")
 
         with open(work, "rb") as fh:
             deck_bytes = fh.read()
-        # F24/契约 §3.2：最终 deck 字节 + 同步后的 spec 在同一组里提交，
-        # 任一个失败整组回滚，不会出现「spec 已改、deck 还是旧的」。
-        mapping = {deck: deck_bytes}
+        # F24：最终 deck 字节 + 同步后的 spec 在同一组里提交，且 spec 先提交以保持 mtime(spec) <= mtime(deck)
+        mapping = {}
         if spec_data is not None:
             mapping[spec_path] = spec_data
+        mapping[deck] = deck_bytes
         for path in safeio.commit_files(mapping, backup_suffix=".pre-morph"):
             print(f"[ok] 成组提交备份 -> {path}")
     finally:

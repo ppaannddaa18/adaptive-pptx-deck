@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,7 +37,7 @@ import safeio  # noqa: E402
 
 DEFAULT_GESTURES = ("rise", "float", "rotate", "fly")
 TITLE_UNIT = "title"
-TITLE_FIELDS = ("delayMs", "durationMs", "effectId", "family", "effect", "direction")
+TITLE_FIELDS = ("delayMs", "durationMs", "effectId", "family", "effect", "direction", "from", "gesture", "travel")
 
 
 def load(path):
@@ -113,6 +114,8 @@ def sync_title_members(usable):
         for key in TITLE_FIELDS:
             if key in base:
                 eff[key] = base[key]
+            elif key == "travel":
+                eff.pop("travel", None)
         synced += 1
     return synced
 
@@ -138,11 +141,14 @@ def unit_groups(usable):
     return groups
 
 
-def apply_cohesion(usable, page, area, gestures, follow_ms):
+def apply_cohesion(usable, page, area, gestures, follow_ms, protected=None):
     """规则 1 + 规则 2。返回 (单元降级数, 跟随者改淡入数)。"""
+    protected = protected or set()
     demoted = followers = 0
     for unit, members in unit_groups(usable).items():
         if len(members) < 2:
+            continue
+        if any((page, shape_of(m)) in protected for m in members):
             continue
         movers = [m for m in members if m.get("family") in gestures]
         leader = max(members, key=lambda m: area.get((page, shape_of(m)), 0.0))
@@ -167,13 +173,34 @@ def apply_cohesion(usable, page, area, gestures, follow_ms):
     return demoted, followers
 
 
-def zero_first(usable, headers):
+def _is_header_name(name, headers):
+    """精确匹配报头形状名（兼容 !! / ! 前缀与数字后缀，但排除 t_title2）。"""
+    bare = str(name or "").lstrip("!")
+    if not bare or bare == "t_title2":
+        return False
+    for h in headers:
+        hb = h.lstrip("!")
+        if not hb:
+            continue
+        if bare == hb:
+            return True
+        if hb != "t_title" and re.fullmatch(re.escape(hb) + r"\d+", bare):
+            return True
+    return False
+
+
+def zero_first(usable, headers, page=None, protected=None):
     """规则 4：body 首个动作归零，报头节拍保持不变。返回是否发生平移。
 
     报头（会被平滑切换接管的形状）既不计入基准，也不参与平移：它们由 morph
     控制，强行减去 body 基准只会把报头之间的相对节拍压成 0（F73）。
     """
-    body = [e for e in usable if not shape_of(e).startswith(headers)]
+    protected = protected or set()
+    body = [
+        e for e in usable
+        if not _is_header_name(shape_of(e), headers)
+        and (page is None or (page, shape_of(e)) not in protected)
+    ]
     if not body:
         return False
     start = min(delay_of(e) for e in body)
@@ -184,19 +211,16 @@ def zero_first(usable, headers):
     return True
 
 
-def clamp_unit_spread(usable, max_spread):
-    """同一 unit 内 delayMs 极差 <= max_spread；超出的成员提前，不改顺序基准。
-
-    motion_spec 按 class 名次错峰，成员多的单元（如一张卡里十几行）会把
-    极差拉到 unitSpreadMax 之上；inspect 的 unit_sync 会判失败。这里以
-    单元最早成员为基准，把落在外面的成员压到 low+max_spread（只提前不推后，
-    总时长不会变长）。返回被调整的成员数。
-    """
+def clamp_unit_spread(usable, max_spread, page=None, protected=None):
+    """同一 unit 内 delayMs 极差 <= max_spread；超出的成员提前，不改顺序基准。"""
     if max_spread <= 0:
         return 0
+    protected = protected or set()
     adjusted = 0
     for members in unit_groups(usable).values():
         if len(members) < 2:
+            continue
+        if page is not None and any((page, shape_of(m)) in protected for m in members):
             continue
         low = min(delay_of(m) for m in members)
         limit = low + max_spread
@@ -409,12 +433,18 @@ def main(argv=None):
     ap.add_argument("--spec", required=True)
     ap.add_argument("--inventory", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--morph-headers", default="t_title,k_kicker,k_rule",
-                    help="会被 morph 接管的形状名前缀，逗号分隔；首拍计算时排除它们")
+    ap.add_argument("--morph-headers", default="t_title,k_kicker,k_chapter,k_rule,rule,p_page",
+                    help="会被 morph 接管的报头形状名，逗号分隔；首拍计算时排除它们")
     ap.add_argument("--follow-ms", type=int, default=15)
     ap.add_argument("--no-cohesion", action="store_true")
     ap.add_argument("--no-zero-first", action="store_true")
     args = ap.parse_args(argv)
+
+    try:
+        safeio.require_distinct([(args.inventory, args.out)], context="retrofit/spec_fixups")
+    except safeio.SafeIOError as exc:
+        print(f"[fail] {exc}", file=sys.stderr)
+        return 1
 
     try:
         spec = load(args.spec)
@@ -424,6 +454,19 @@ def main(argv=None):
         return 1
     before_types, motion_templates = motion_snapshot(spec)
     headers = tuple(x.strip() for x in args.morph_headers.split(",") if x.strip())
+
+    # 保护 chain_start 组件锚点与成员，避免后处理破坏 component_chain_start_sync
+    chain_start_protected = set()
+    for rec in spec.get("components") or []:
+        if not isinstance(rec, dict) or rec.get("state") != "chain_start" or rec.get("over_cap"):
+            continue
+        pg = rec.get("page")
+        for key in ("anchor", "track"):
+            if rec.get(key):
+                chain_start_protected.add((pg, str(rec[key])))
+        for m in rec.get("members") or []:
+            if isinstance(m, dict) and m.get("shape"):
+                chain_start_protected.add((pg, str(m["shape"])))
 
     follow_ms = args.follow_ms
     if follow_ms < 0:
@@ -457,12 +500,12 @@ def main(argv=None):
 
         # 1) + 2) 单元一致性（zoom 也算位移成员）
         if not args.no_cohesion:
-            d, f = apply_cohesion(usable, page, area, gestures, follow_ms)
+            d, f = apply_cohesion(usable, page, area, gestures, follow_ms, protected=chain_start_protected)
             demoted += d
             followers += f
 
         # 4) 首拍归零
-        if not args.no_zero_first and zero_first(usable, headers):
+        if not args.no_zero_first and zero_first(usable, headers, page=page, protected=chain_start_protected):
             shifted += 1
 
         # 缺字段/异常输入兜底：任何规则都不得写出负延迟
@@ -473,7 +516,7 @@ def main(argv=None):
 
         # 5) 单元同拍：同一 unit 的 delay 极差压到 spec 的 unitSpreadMax 以内
         if not args.no_cohesion:
-            squashed += clamp_unit_spread(usable, unit_spread_max)
+            squashed += clamp_unit_spread(usable, unit_spread_max, page=page, protected=chain_start_protected)
 
     if clamped:
         warn(f"{clamped} 个 effect 的 delayMs 为负，已归零")

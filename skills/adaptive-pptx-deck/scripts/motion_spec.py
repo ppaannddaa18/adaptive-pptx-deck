@@ -629,7 +629,20 @@ def _plan_page(slide, archetype, roles, skip, palettes, comp_palettes, cfg, stat
             else:
                 intra = int(beat.get("intra", default_intra))
             ranks = {s["name"]: _intra_rank(s, intra_order) for s in members}
-            base_rank = min(ranks.values()) if ranks else 0
+            # 稠密压缩：只对单元内实际出现的 rank 排步阶，消除缺失中间类
+            # 在稀疏 intra_order 下造成的虚高延迟差（如 closing 的 container→emphasis）。
+            rank_step = {r: i for i, r in enumerate(sorted(set(ranks.values())))}
+            steps = {name: rank_step[r] for name, r in ranks.items()}
+            max_step = max(steps.values()) if steps else 0
+            spread_cap = int(cfg.get("unit_spread_max", 160))
+            if unit_intra and unit_key in unit_intra:
+                spread_cap = min(spread_cap, int(cfg.get("follow_window_ms", 80)))
+            if max_step > 0 and max_step * intra > spread_cap:
+                # 硬上限钳制：按比例压低每步延迟，保证同单元 spread <= cap。
+                step_ms = {step: int(step * spread_cap // max_step)
+                           for step in set(steps.values())}
+            else:
+                step_ms = {step: step * intra for step in set(steps.values())}
             for shape in members:
                 if decisions is not None:
                     decision = decisions[shape["name"]]
@@ -659,7 +672,7 @@ def _plan_page(slide, archetype, roles, skip, palettes, comp_palettes, cfg, stat
                     raise SystemExit(f"非法效果 id {effect_id}（第 {index} 页 {shape['name']}）")
                 duration = min(int(pick.get("duration", 300)), max_effect)
                 from_dir = _resolve_from(shape, pick, cfg)
-                offset = pos * unit_gap + (ranks[shape["name"]] - base_rank) * intra
+                offset = pos * unit_gap + step_ms[steps[shape["name"]]]
                 item = {
                     "shape": shape["name"],
                     "role": shape["role"],
@@ -1304,19 +1317,19 @@ def _card_component_groups(inventory, groups, tol=COMPONENT_TOL_IN,
     page_area = _page_area(inventory)
     indexed_pages = {pno: _index_page(shapes) for pno, shapes in pages.items()}
 
-    chain_excl = {}
-    track_of = {}
+    # 凡已由 _component_groups 接管的轨道锚点（含 continuous / chain_start / over_cap / covered_anchor）
+    # 及其成员/kept/ambiguous，一律排除在卡片规则之外，避免覆盖 v4 规则 2/3（foreign_counterpart / covered_anchor）
+    # 或冲掉 over_cap 保护。
+    track_excl = {}
     for rec in groups:
         page = int(rec["page"])
-        if rec.get("track") and rec.get("anchor"):
-            track_of[(page, rec["anchor"])] = rec["track"]
-        if rec.get("state") != "chain_start":
-            continue
-        names = chain_excl.setdefault(page, set())
+        names = track_excl.setdefault(page, set())
         if rec.get("anchor"):
             names.add(rec["anchor"])
-        for member in rec.get("members") or []:
-            names.add(member.get("shape"))
+        for field in ("members", "kept", "ambiguous"):
+            for item in rec.get(field) or []:
+                if isinstance(item, dict) and item.get("shape"):
+                    names.add(item["shape"])
 
     out = []
     for page_no in sorted(indexed_pages):
@@ -1327,9 +1340,14 @@ def _card_component_groups(inventory, groups, tol=COMPONENT_TOL_IN,
         prev_cards = [s for s in prev if _is_card_shape(s)]
         if not prev_cards:
             continue
-        excluded = chain_excl.get(page_no, set())
-        cards = [s for s in indexed if _is_card_shape(s)
-                 and s["name"] not in excluded]
+        excluded = track_excl.get(page_no, set())
+        cards = [
+            s for s in indexed
+            if _is_card_shape(s)
+            and s["name"] not in excluded
+            and _bbox_area(s["bbox"]) / page_area <= area_cap
+            and not _cover_above(indexed, s, page_area)
+        ]
         if not cards:
             continue
         card_names = {s["name"] for s in cards}
@@ -1339,30 +1357,28 @@ def _card_component_groups(inventory, groups, tol=COMPONENT_TOL_IN,
                 continue
             if shape["name"].startswith("!!"):
                 continue
-            hosts = [c for c in cards
-                     if _bbox_area(c["bbox"]) / page_area <= area_cap
-                     and _bbox_contains(shape["bbox"], c["bbox"], tol)]
+            hosts = [
+                c for c in cards
+                if shape["z"] > c["z"]
+                and _same_layer(indexed, c["z"], shape["z"], page_area)
+                and _bbox_contains(shape["bbox"], c["bbox"], tol)
+            ]
             if hosts:
                 assigned[shape["name"]] = min(
                     hosts, key=lambda c: _bbox_area(c["bbox"]))["name"]
 
         for card in cards:
             area = _bbox_area(card["bbox"]) / page_area
-            if area > area_cap:
-                continue
-            track_name = track_of.get((page_no, card["name"]))
             best = max(prev_cards, key=lambda p: (
                 _bbox_iou(card["bbox"], p["bbox"]),
                 -_bbox_center_dist(card["bbox"], p["bbox"])))
             ratio = (_bbox_area(card["bbox"]) / _bbox_area(best["bbox"])
                      if _bbox_area(best["bbox"]) > 0 else None)
-            # 轨道成员卡在 deck 里会被改名为 !!heroN，轨道入场由链起点规则管理，
-            # 不作为卡内内容删除；只收编它的内容。
-            members = []
-            if track_name is None:
-                members.append({"shape": card["name"], "rule": "self",
-                                "unit": card.get("unit"),
-                                "bbox": list(card["bbox"])})
+            members = [{
+                "shape": card["name"], "rule": "self",
+                "unit": card.get("unit"),
+                "bbox": list(card["bbox"]),
+            }]
             for name, owner in assigned.items():
                 if owner != card["name"]:
                     continue
@@ -1374,8 +1390,8 @@ def _card_component_groups(inventory, groups, tol=COMPONENT_TOL_IN,
                 "page": page_no,
                 "kind": "card",
                 "anchor": card["name"],
-                "track": track_name or card["name"],
-                "trackMember": bool(track_name),
+                "track": card["name"],
+                "trackMember": False,
                 "state": "continuous",
                 "unit": card.get("unit"),
                 "anchorBbox": list(card["bbox"]),
@@ -1761,20 +1777,6 @@ def _build_auto(inventory, profile, overrides=None, cap_override=None, brief=Non
         if component_protect and not morph_only and morph_plan.get("slides"):
             component_groups = _component_groups(inventory, morph_plan)
             card_groups = _card_component_groups(inventory, component_groups)
-            if card_groups:
-                # 卡片规则会覆盖轨道组件的 kept/ambiguous 例外：被删效果的形状
-                # 不能再留在 kept/ambiguous 里，否则 inspect 会判“效果已删”。
-                card_shapes = {(int(r["page"]), m["shape"])
-                               for r in card_groups for m in r["members"]}
-                card_shapes |= {(int(r["page"]), r["anchor"]) for r in card_groups}
-                for rec in component_groups:
-                    if rec.get("kind") == "card":
-                        continue
-                    page = int(rec["page"])
-                    rec["kept"] = [k for k in (rec.get("kept") or [])
-                                   if (page, k.get("shape")) not in card_shapes]
-                    rec["ambiguous"] = [a for a in (rec.get("ambiguous") or [])
-                                        if (page, a.get("shape")) not in card_shapes]
             component_groups += card_groups
             if component_groups:
                 stats = _protect_components(slides_out, component_groups,

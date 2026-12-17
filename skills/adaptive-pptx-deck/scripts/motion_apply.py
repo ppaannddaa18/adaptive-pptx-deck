@@ -29,16 +29,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import ooxml_utils  # noqa: E402
 import safeio  # noqa: E402  —— scripts 目录下的写入安全库
 
-DIRECTIONAL = {2, 12, 16, 17, 22}
-
-# 实测（PowerPoint COM → slide XML）：同一整数在 Wipe / Stretch 上语义相反，
-# 所以方向必须按效果分别映射，不能共用一个 from→int 表。
-DIRECTION_INTS = {
-    "Wipe": {"left": 2, "right": 4, "top": 3, "bottom": 1},
-    "Stretch": {"left": 4, "right": 2, "top": 1, "bottom": 3},
-}
+DIRECTIONAL = ooxml_utils.DIRECTIONAL_EFFECTS
+DIRECTION_INTS = ooxml_utils.DIRECTION_INTS_BY_NAME
 
 # Slide XML 里的 ppt_y 位移锚点（如 #ppt_y+1、#ppt_y-.03、#ppt_y-0.03）。
 _PPT_Y_ANCHOR = re.compile(r'val="#ppt_y([+-][^"]*)"')
@@ -156,9 +151,7 @@ def _resolve_direction(effect_name, effect_id, item):
     if item.get("direction") is not None:
         return int(item["direction"])
     from_dir = item.get("from")
-    if not from_dir or from_dir == "auto":
-        return None
-    return DIRECTION_INTS.get(effect_name, {}).get(from_dir)
+    return ooxml_utils.resolve_direction_int(effect_name, int(effect_id), from_dir)
 
 
 def _fmt(value):
@@ -191,7 +184,7 @@ class _SpanBlock:
 
 
 def _spid_names(xml):
-    """从 slide XML 解析全部 <p:cNvPr id="..." name="..."/>，不受属性顺序或 descr 等额外属性影响。"""
+    """从 slide XML 解析顶层形状的 <p:cNvPr id="..." name="..."/>，避免组内子形状遮蔽顶层同名形状。"""
     import html
     from lxml import etree
 
@@ -212,7 +205,6 @@ def _spid_names(xml):
         try:
             root = etree.fromstring(wrapped)
         except etree.XMLSyntaxError:
-            # 最终兜底：逐标签解析属性，依然不受属性顺序影响
             out = {}
             for m in re.finditer(r"<p:cNvPr\b([^>]*)/?>", xml if isinstance(xml, str) else xml.decode("utf-8", "replace")):
                 attrs = dict(re.findall(r'([\w:]+)="([^"]*)"', m.group(1)))
@@ -220,7 +212,27 @@ def _spid_names(xml):
                 if sid and sid.isdigit() and nm is not None:
                     out[sid] = html.unescape(nm)
             return out
+
+    # 优先仅采集 <p:spTree> 直接子形状的 cNvPr，防止组合内子形状的 name 覆盖顶层形状 spid
+    sp_tree = root.find(".//{http://schemas.openxmlformats.org/presentationml/2006/main}spTree")
     out = {}
+    if sp_tree is not None:
+        nv_tags = ("nvSpPr", "nvPicPr", "nvCxnSpPr", "nvGraphicFramePr", "nvGrpSpPr")
+        for child in sp_tree:
+            if not isinstance(child.tag, str):
+                continue
+            for nv in child:
+                if isinstance(nv.tag, str) and nv.tag.rsplit("}", 1)[-1] in nv_tags:
+                    for sub in nv:
+                        if isinstance(sub.tag, str) and sub.tag.rsplit("}", 1)[-1] == "cNvPr":
+                            sid = sub.get("id")
+                            nm = sub.get("name")
+                            if sid and sid.isdigit() and nm is not None:
+                                out[sid] = nm
+                    break
+        if out:
+            return out
+
     for el in root.iter():
         if isinstance(el.tag, str) and el.tag.rsplit("}", 1)[-1] == "cNvPr":
             sid = el.get("id")
@@ -234,9 +246,13 @@ _PAR_TAG_RE = re.compile(r"<(/?)p:par\b([^>]*)>")
 
 
 def _rise_blocks(xml):
-    """定位所有 presetID="37" 的 RiseUp 动画块，按 <p:par> 嵌套深度平衡匹配，避免被内层 </p:par> 提前截断。"""
+    """定位所有入场 presetID="37"（排除退场 SinkDown）的 RiseUp 动画块，按 <p:par> 嵌套深度平衡匹配。"""
     blocks = []
     for m in re.finditer(r'<p:cTn\b[^>]*\bpresetID="37"[^>]*>', xml):
+        tag_text = m.group(0)
+        cls_m = re.search(r'\bpresetClass="([^"]+)"', tag_text)
+        if cls_m and cls_m.group(1) != "entr":
+            continue
         start = m.start()
         depth = 1  # 当前 <p:cTn> 位于外层 <p:par> 之内，需找到与外层对应的 </p:par>
         pos = m.end()
@@ -453,18 +469,26 @@ def _pair_rise_blocks(slide, items, blocks, spid_by_name):
 
 
 def _patch_rise_small(work, targets, spec, warnings):
-    """targets: [{slide, shape, travel}]；按 spid 定位并缩小 RiseUp 的位移。
+    """targets: [{slide, shape, travel}]；用 lxml XML 定位并缩小 RiseUp 入场块的位移。
 
     任何“找不到块/无法定位”的情况都直接中止：宁可保留旧 deck，也不交付
     spec 与文件不一致的结果。位移锚点不全时整块降级为 Fade（而不是只改一半）；
     降级只改内存里的 spec，由 apply_spec 与 deck 字节同组提交（F45/F46）。
     """
+    from lxml import etree
+
     downgraded = []
     if not targets:
         return downgraded
     by_slide = {}
     for target in targets:
         by_slide.setdefault(int(target["slide"]), []).append(target)
+
+    p_ns = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+    tag_ctn = p_ns + "cTn"
+    tag_sptgt = p_ns + "spTgt"
+    tag_strval = p_ns + "strVal"
+    tag_anim = p_ns + "anim"
 
     with zipfile.ZipFile(work) as zf:
         entries = {name: zf.read(name) for name in zf.namelist()}
@@ -476,33 +500,130 @@ def _patch_rise_small(work, targets, spec, warnings):
         path = parts.get(slide) or f"ppt/slides/slide{slide}.xml"
         if path not in entries:
             raise RuntimeError(f"p{slide}: 找不到幻灯片部件 {path}，RiseSmall 无法修补")
-        xml = entries[path].decode("utf-8")
-        spid_by_name = {name: spid for spid, name in _spid_names(xml).items()}
-        blocks = _rise_blocks(xml)
-        assigned = _pair_rise_blocks(slide, items, blocks, spid_by_name)
-        # 从后往前改，靠前的块偏移不会被后面的替换影响。
-        for target, hit in sorted(assigned, key=lambda pair: pair[1].start(),
-                                  reverse=True):
+        raw_bytes = entries[path]
+        spid_by_name = {name: spid for spid, name in _spid_names(raw_bytes).items()}
+        try:
+            root = etree.fromstring(raw_bytes)
+        except etree.XMLSyntaxError as exc:
+            raise RuntimeError(f"p{slide}: 幻灯片 XML 解析失败：{exc}") from exc
+
+        # 查找所有入场 RiseUp 块（presetID="37" 且 presetClass 不为退场）
+        ctn_nodes = [
+            el for el in root.iter(tag_ctn)
+            if el.get("presetID") == "37" and el.get("presetClass") in (None, "entr")
+        ]
+
+        # 按 spid 优先配对，无 spTgt 块按顺序兜底
+        assigned = []
+        used = set()
+        for target in items:
             name = target["shape"]
-            travel = float(target.get("travel",
-                                      spec.get("riseTravelDefault", 0.035)))
+            spid = spid_by_name.get(name)
+            chosen = None
+            if spid:
+                for idx, node in enumerate(ctn_nodes):
+                    if idx in used:
+                        continue
+                    sp_tgt = node.find(".//" + tag_sptgt)
+                    if sp_tgt is not None and sp_tgt.get("spid") == spid:
+                        chosen = idx
+                        break
+            if chosen is None:
+                for idx, node in enumerate(ctn_nodes):
+                    if idx in used:
+                        continue
+                    if node.find(".//" + tag_sptgt) is None:
+                        chosen = idx
+                        break
+            if chosen is None:
+                raise RuntimeError(
+                    f"p{slide}:{name} 找不到 RiseUp 动画块（spid={spid}）；"
+                    "已中止，deck 未被替换")
+            used.add(chosen)
+            assigned.append((target, ctn_nodes[chosen]))
+
+        slide_touched = False
+        for target, ctn in assigned:
+            name = target["shape"]
+            travel = float(target.get("travel", spec.get("riseTravelDefault", 0.035)))
             if not 0 < travel <= 1:
                 raise RuntimeError(f"p{slide}:{name} 的 travel={travel} 非法（应在 0–1）")
-            block = hit.group(0)
-            new, reason = _rewrite_rise_block(block, travel)
+            if travel >= 1.0:
+                continue
+
+            # 收集该 cTn 子树内全部 #ppt_y±... 偏移锚点（bare "#ppt_y" 为归位终点帧，跳过不改写）
+            anchor_nodes = []
+            anchor_vals = []
+            bad_anchor = False
+            for sv in ctn.iter(tag_strval):
+                val = sv.get("val") or ""
+                if not val.startswith("#ppt_y"):
+                    continue
+                suffix = val[6:]
+                if not suffix:
+                    continue
+                if suffix[0] not in "+-":
+                    bad_anchor = True
+                    break
+                try:
+                    num = float(suffix)
+                except ValueError:
+                    bad_anchor = True
+                    break
+                if not math.isfinite(num):
+                    bad_anchor = True
+                    break
+                anchor_nodes.append(sv)
+                anchor_vals.append(num)
+
+            reason = None
+            if bad_anchor or len(anchor_nodes) < 2:
+                reason = "RiseUp 块的 ppt_y 位移锚点结构不符合预期"
+            else:
+                primary, bounces = anchor_vals[0], anchor_vals[1:]
+                if not primary > 0:
+                    reason = f"主位移不是正向整页位移（{primary:g}）"
+                elif any(v >= 0 for v in bounces):
+                    reason = "回弹位移不是负值"
+                elif any(abs(v - bounces[0]) > 1e-9 for v in bounces):
+                    reason = "重复回弹位移锚点数值不一致"
+
             if reason is not None:
-                text = _downgrade_rise_block(block)
-                xml = xml[:hit.start()] + text + xml[hit.end():]
+                # 整块降级为 Fade(10) 并移除全部 <p:anim> 位移动画
+                ctn.set("presetID", "10")
+                for anim_el in list(ctn.iter(tag_anim)):
+                    parent = anim_el.getparent()
+                    if parent is not None:
+                        parent.remove(anim_el)
+                leftover_y = any(
+                    (sv.get("val") or "").startswith("#ppt_y")
+                    for sv in ctn.iter(tag_strval)
+                )
+                if leftover_y:
+                    raise RuntimeError(
+                        "RiseSmall 块无法安全降级为 Fade（仍残留 #ppt_y）；已中止，deck 未被替换")
                 downgraded.append((slide, name))
                 warnings.append(
                     f"p{slide}:{name} RiseSmall 位移锚点未命中（{reason}），"
                     "已整体降级为 Fade（spec 将随 deck 同组提交）")
-                touched = True
+                slide_touched = True
                 continue
-            if new != block:
-                xml = xml[:hit.start()] + new + xml[hit.end():]
-                touched = True
-        entries[path] = xml.encode("utf-8")
+
+            travel_val = f"#ppt_y+{_fmt(travel)}"
+            bounce_val = f"#ppt_y-{_fmt(max(0.002, travel / 4.0))}"
+            if anchor_nodes[0].get("val") != travel_val:
+                anchor_nodes[0].set("val", travel_val)
+                slide_touched = True
+            for sv in anchor_nodes[1:]:
+                if sv.get("val") != bounce_val:
+                    sv.set("val", bounce_val)
+                    slide_touched = True
+
+        if slide_touched:
+            entries[path] = etree.tostring(
+                root, xml_declaration=True, encoding="UTF-8", standalone=True
+            )
+            touched = True
 
     if downgraded:
         _sync_downgraded_spec(spec, downgraded)
@@ -511,10 +632,17 @@ def _patch_rise_small(work, targets, spec, warnings):
         return downgraded
 
     tmp = work + ".patch"
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as out:
-        for name, data in entries.items():
-            out.writestr(infos[name], data)
-    os.replace(tmp, work)
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as out:
+            for name, data in entries.items():
+                out.writestr(infos[name], data)
+        safeio._replace_with_retry(tmp, work)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     return downgraded
 
 
@@ -586,8 +714,79 @@ def _read_bytes(path):
         return fh.read()
 
 
-def apply_spec(deck, spec, backup=None, keep_work=False, spec_path=None):
-    import win32com.client as win32
+def write_effects_on_pres(pres, spec, warnings):
+    """在已打开的 PowerPoint 演示文稿对象上写入 spec 全部入场动画。
+
+    返回 ``(applied, rise_targets)``，供 ``apply_spec`` 与 ``morph_first`` 合并 COM 会话共用。
+    """
+    risen_default = float(spec.get("riseTravelDefault", 0.035))
+    pages = sorted(int(s["slide"]) for s in spec["slides"])
+    expected = list(range(1, pres.Slides.Count + 1))
+    if pages != expected:
+        raise RuntimeError(
+            f"spec 页集合 {pages} 与文件页集合 {expected} 不一致；"
+            "请用当前版本的 motion_spec 重新生成")
+
+    rise_targets = []
+    applied = 0
+    for slide_spec in spec["slides"]:
+        index = int(slide_spec["slide"])
+        if index < 1 or index > pres.Slides.Count:
+            raise RuntimeError(f"spec 指向第 {index} 页，但文件只有 {pres.Slides.Count} 页")
+        slide = pres.Slides(index)
+        shapes = {shape.Name: shape for shape in slide.Shapes}
+
+        missing = [e["shape"] for e in slide_spec["effects"] if e["shape"] not in shapes]
+        if missing:
+            raise RuntimeError(f"第 {index} 页缺少形状：{', '.join(missing)}")
+
+        seq = slide.TimeLine.MainSequence
+        while seq.Count:
+            seq.Item(seq.Count).Delete()
+
+        for item in slide_spec["effects"]:
+            shape = shapes[item["shape"]]
+            effect = seq.AddEffect(shape, int(item["effectId"]), 0, 2, -1)
+            direction = _resolve_direction(item.get("effect", ""), item["effectId"], item)
+            if direction is not None:
+                expected_dir = int(direction)
+                try:
+                    # 方向必须在时长之前设置：部分效果设置方向会把时长重置为默认值
+                    effect.EffectParameters.Direction = expected_dir
+                except Exception as exc:
+                    warnings.append(f"{index}:{item['shape']} 方向设置失败（expect={expected_dir}）：{exc}")
+                else:
+                    try:
+                        got_dir = int(effect.EffectParameters.Direction)
+                        if got_dir != expected_dir:
+                            warnings.append(
+                                f"{index}:{item['shape']} 方向读回不一致：expect={expected_dir} got={got_dir}"
+                            )
+                    except Exception as exc:
+                        warnings.append(f"{index}:{item['shape']} 方向读回失败：{exc}")
+            effect.Timing.Duration = float(item["durationMs"]) / 1000.0
+            effect.Timing.TriggerDelayTime = float(item["delayMs"]) / 1000.0
+            got_dur = int(round(effect.Timing.Duration * 1000))
+            got_delay = int(round(effect.Timing.TriggerDelayTime * 1000))
+            if abs(got_dur - int(item["durationMs"])) > 20 or abs(got_delay - int(item["delayMs"])) > 20:
+                raise RuntimeError(
+                    f"{index}:{item['shape']} 时长/延迟未生效：{got_dur}/{got_delay} "
+                    f"期望 {item['durationMs']}/{item['delayMs']}")
+            if int(effect.EffectType) != int(item["effectId"]):
+                raise RuntimeError(
+                    f"{index}:{item['shape']} 效果类型被改成 {effect.EffectType}，期望 {item['effectId']}")
+            if item.get("effect") == "RiseSmall":
+                rise_targets.append({
+                    "slide": index,
+                    "shape": item["shape"],
+                    "travel": float(item.get("travel", risen_default)),
+                })
+            applied += 1
+    return applied, rise_targets
+
+
+def apply_spec(deck, spec, backup=None, keep_work=False, spec_path=None, skip_verify=False):
+    import com_utils
 
     deck = os.path.abspath(deck)
     work = deck + ".work.pptx"
@@ -600,7 +799,6 @@ def apply_spec(deck, spec, backup=None, keep_work=False, spec_path=None):
     shutil.copy2(deck, work)
 
     warnings = []
-    risen_default = float(spec.get("riseTravelDefault", 0.035))
     if backup:
         # 直接调用 apply_spec（如 guide.py）时也要保证备份对应本轮 deck：
         # 相同则复用，不同则另存唯一名，绝不沿用旧备份还声称已备份。
@@ -611,137 +809,46 @@ def apply_spec(deck, spec, backup=None, keep_work=False, spec_path=None):
                 f"（旧备份保留：{os.path.abspath(backup)}）")
         backup = resolved
 
-    rise_targets = []
-    applied = 0
-    app = None
-    pres = None
-    try:
-        import com_utils
-        app, had_open = com_utils.acquire_powerpoint()
-        pres = app.Presentations.Open(work, WithWindow=False, ReadOnly=False)
-
-        pages = sorted(int(s["slide"]) for s in spec["slides"])
-        expected = list(range(1, pres.Slides.Count + 1))
-        if pages != expected:
-            raise RuntimeError(
-                f"spec 页集合 {pages} 与文件页集合 {expected} 不一致；"
-                "请用当前版本的 motion_spec 重新生成")
-
-        for slide_spec in spec["slides"]:
-            index = int(slide_spec["slide"])
-            if index < 1 or index > pres.Slides.Count:
-                raise RuntimeError(f"spec 指向第 {index} 页，但文件只有 {pres.Slides.Count} 页")
-            slide = pres.Slides(index)
-            shapes = {shape.Name: shape for shape in slide.Shapes}
-
-            missing = [e["shape"] for e in slide_spec["effects"] if e["shape"] not in shapes]
-            if missing:
-                raise RuntimeError(f"第 {index} 页缺少形状：{', '.join(missing)}")
-
-            seq = slide.TimeLine.MainSequence
-            while seq.Count:
-                seq.Item(seq.Count).Delete()
-
-            for item in slide_spec["effects"]:
-                shape = shapes[item["shape"]]
-                effect = seq.AddEffect(shape, int(item["effectId"]), 0, 2, -1)
-                direction = _resolve_direction(item.get("effect", ""), item["effectId"], item)
-                if direction is not None:
-                    try:
-                        # 方向必须在时长之前设置：部分效果设置方向会把时长重置为默认值
-                        effect.EffectParameters.Direction = int(direction)
-                    except Exception as exc:
-                        warnings.append(f"{index}:{item['shape']} 方向设置失败：{exc}")
-                effect.Timing.Duration = float(item["durationMs"]) / 1000.0
-                effect.Timing.TriggerDelayTime = float(item["delayMs"]) / 1000.0
-                got_dur = int(round(effect.Timing.Duration * 1000))
-                got_delay = int(round(effect.Timing.TriggerDelayTime * 1000))
-                if abs(got_dur - int(item["durationMs"])) > 20 or abs(got_delay - int(item["delayMs"])) > 20:
-                    raise RuntimeError(
-                        f"{index}:{item['shape']} 时长/延迟未生效：{got_dur}/{got_delay} "
-                        f"期望 {item['durationMs']}/{item['delayMs']}")
-                if int(effect.EffectType) != int(item["effectId"]):
-                    raise RuntimeError(
-                        f"{index}:{item['shape']} 效果类型被改成 {effect.EffectType}，期望 {item['effectId']}")
-                if item.get("effect") == "RiseSmall":
-                    rise_targets.append({
-                        "slide": index,
-                        "shape": item["shape"],
-                        "travel": float(item.get("travel", risen_default)),
-                    })
-                applied += 1
-
-        pres.Save()
-        pres.Close()
-        pres = None
-        com_utils.safe_quit_powerpoint(app, had_open)
-        app = None
-    except Exception:
-        try:
-            if pres is not None:
-                pres.Close()
-        except Exception as close_exc:
-            print(f"[warn] 工作副本 Close 失败：{close_exc}")
-        try:
-            if app is not None:
-                com_utils.safe_quit_powerpoint(app, had_open)
-        except Exception as quit_exc:
-            print(f"[warn] PowerPoint Quit 失败：{quit_exc}")
-        if os.path.exists(work):
-            try:
-                os.remove(work)
-            except OSError:
-                print(f"[warn] 临时文件未能删除，可手动删除：{work}")
-        raise
-
     downgraded = []
     try:
+        with com_utils.PowerPointSession() as session:
+            pres = session.open_presentation(work, read_only=False, with_window=False)
+            applied, rise_targets = write_effects_on_pres(pres, spec, warnings)
+            pres.Save()
+            session.close_presentation(pres)
+
         if rise_targets:
             downgraded = _patch_rise_small(work, rise_targets, spec, warnings)
-            _verify_work(work, spec)
+            if not skip_verify:
+                _verify_work(work, spec)
         if downgraded and not spec_path:
             raise RuntimeError(
                 "RiseSmall 需要降级，但未提供 spec_path；"
                 "为避免 spec 与 deck 不一致，已中止")
-    except BaseException:
-        if os.path.exists(work):
+
+        if keep_work:
+            # 交付文件不替换：spec 也不能单方面落盘，否则会描述一份还没交付的 deck。
+            if downgraded:
+                warnings.append(
+                    "已降级 RiseSmall，但 --keep-work 保留工作副本、交付文件未替换，"
+                    "spec 未同步；确认工作副本后再重跑才能交付")
+            return applied, warnings
+
+        # 降级同步后的 spec 排在 deck 之前同组提交，保证 mtime(spec) <= mtime(deck)（避免 guide 误判过期）。
+        payload = {}
+        if downgraded:
+            payload[spec_path] = spec
+        payload[deck] = _read_bytes(work)
+        safeio.commit_files(payload, backup_suffix=".pre-anim")
+        if downgraded:
+            warnings.append(f"spec 已随 deck 同组提交降级项：{spec_path}")
+        return applied, warnings
+    finally:
+        if not keep_work and os.path.exists(work):
             try:
                 os.remove(work)
             except OSError as cleanup_exc:
-                print(f"[warn] 临时文件未能删除，可手动删除：{work}（{cleanup_exc}）")
-        raise
-
-    if keep_work:
-        # 交付文件不替换：spec 也不能单方面落盘，否则会描述一份还没交付的 deck。
-        if downgraded:
-            warnings.append(
-                "已降级 RiseSmall，但 --keep-work 保留工作副本、交付文件未替换，"
-                "spec 未同步；确认工作副本后再重跑才能交付")
-        return applied, warnings
-
-    # deck 字节 + 降级同步后的 spec 同组提交（REPAIR_CONTRACT §3.2）。
-    # 替换级的占用重试只在 safeio 内部做一次，这里不再整组重试（避免 3×3 与重复备份）。
-    payload = {deck: _read_bytes(work)}
-    if downgraded:
-        payload[spec_path] = spec
-    try:
-        safeio.commit_files(payload, backup_suffix=".pre-anim")
-    except BaseException:
-        try:
-            os.remove(work)
-        except OSError as cleanup_exc:
-            print(f"[warn] 临时文件未能删除，可手动删除：{work}（{cleanup_exc}）")
-        raise
-    if downgraded:
-        warnings.append(f"spec 已随 deck 同组提交降级项：{spec_path}")
-
-    if os.path.exists(work):
-        try:
-            os.remove(work)
-        except OSError:
-            warnings.append(f"临时文件未能删除，可手动删除：{work}")
-
-    return applied, warnings
+                warnings.append(f"临时文件未能删除，可手动删除：{work}（{cleanup_exc}）")
 
 
 def main(argv: list[str] | None = None) -> int:

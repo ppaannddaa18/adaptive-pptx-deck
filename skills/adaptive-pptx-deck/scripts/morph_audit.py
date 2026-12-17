@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -37,6 +38,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import qa_common  # noqa: E402
 import safeio  # noqa: E402  （需要先把自己所在目录加入 sys.path）
 
 P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
@@ -45,8 +47,11 @@ P159 = "{http://schemas.microsoft.com/office/powerpoint/2015/09/main}"
 MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 MORPH_EFFECT = 3954
 
-PASS, FAIL, INCOMPLETE, EXEMPT = "PASS", "FAIL", "INCOMPLETE", "EXEMPT"
-_STATUSES = (PASS, FAIL, INCOMPLETE, EXEMPT)
+PASS = qa_common.PASS
+FAIL = qa_common.FAIL
+INCOMPLETE = qa_common.INCOMPLETE
+EXEMPT = qa_common.EXEMPT
+_STATUSES = qa_common.VALID_STATUSES
 
 
 def load_json(path):
@@ -56,32 +61,22 @@ def load_json(path):
 
 def _check(name, status, detail="", *, required=True, exempt_reason=None):
     """构造一条四态检查项；``ok`` 保留给旧消费方。"""
-    if status not in _STATUSES:
-        raise ValueError(f"非法检查状态：{status!r}")
-    return {
-        "name": name,
-        "status": status,
-        "ok": status in (PASS, EXEMPT),
-        "detail": str(detail),
-        "required": bool(required),
-        "exemptReason": exempt_reason,
-    }
+    return qa_common.make_check(
+        name, status, detail, required=required, exempt_reason=exempt_reason
+    )
 
 
 def summarize(checks):
     """计算 failed/incomplete/exempt/requiredMissing/deliverable。"""
-    failed = sum(1 for c in checks if c.get("status") == FAIL)
-    incomplete = sum(1 for c in checks if c.get("status") == INCOMPLETE)
-    exempt = sum(1 for c in checks if c.get("status") == EXEMPT)
-    required_missing = [c.get("name") for c in checks
-                        if c.get("required") and c.get("status") == INCOMPLETE]
-    return {
-        "failed": failed,
-        "incomplete": incomplete,
-        "exempt": exempt,
-        "requiredMissing": required_missing,
-        "deliverable": failed == 0 and not required_missing,
-    }
+    return qa_common.summarize_checks(checks)
+
+
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 18), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _plan_roots(plan_path):
@@ -122,11 +117,13 @@ def iter_shapes(shapes):
             yield from iter_shapes(shape.shapes)
 
 
+def _shapes_on(slide, name):
+    return [shape for shape in iter_shapes(slide.shapes) if shape.name == name]
+
+
 def _shape_on(slide, name):
-    for shape in iter_shapes(slide.shapes):
-        if shape.name == name:
-            return shape
-    return None
+    matches = _shapes_on(slide, name)
+    return matches[0] if matches else None
 
 
 def _transition_checks(slide):
@@ -138,6 +135,8 @@ def _transition_checks(slide):
             break
     if ac is None:
         return False, "no AlternateContent"
+    if el.find(P + "transition") is not None:
+        return False, "duplicate direct p:transition alongside mc:AlternateContent"
     choice = ac.find(MC + "Choice")
     if choice is None:
         return False, "no mc:Choice"
@@ -149,7 +148,7 @@ def _transition_checks(slide):
     morph = transition.find(P159 + "morph")
     if morph is None:
         return False, "no p159:morph"
-    if morph.get("option") != "byObject":
+    if morph.get("option", "byObject") != "byObject":
         return False, f"option={morph.get('option')!r}"
     if next(el.iter(P14 + "morph"), None) is not None:
         return False, "p14:morph present"
@@ -329,24 +328,25 @@ def audit(plan, deck=None, plan_path=None, use_com=True, inspect_path=None,
             "clean" if not gaps else f"gaps={gaps}")
 
         for index in slides:
-            shape = _shape_on(prs.slides[index - 1], name)
-            add(f"track_{name}_p{index:02d}_exists", shape is not None,
-                "found" if shape is not None else f"missing (was {members[index]})")
-            if shape is not None:
-                in_group = any(parent.tag == qn("p:grpSp")
-                               for parent in shape._element.iterancestors())
+            matched_shapes = _shapes_on(prs.slides[index - 1], name)
+            add(f"track_{name}_p{index:02d}_exists", bool(matched_shapes),
+                f"found={len(matched_shapes)}" if matched_shapes else f"missing (was {members[index]})")
+            if matched_shapes:
+                in_group = any(
+                    any(parent.tag == qn("p:grpSp") for parent in sh._element.iterancestors())
+                    for sh in matched_shapes
+                )
                 add(f"track_{name}_p{index:02d}_not_grouped", not in_group,
                     "top-level" if not in_group
                     else "在组合内，Morph 不会单独匹配组内子元素；请先取消组合")
-            if shape is not None:
-                is_gf = shape._element.tag == qn("p:graphicFrame")
+                is_gf = any(sh._element.tag == qn("p:graphicFrame") for sh in matched_shapes)
                 add(f"track_{name}_p{index:02d}_not_graphic_frame", not is_gf,
                     "ok" if not is_gf else "p:graphicFrame（原生图表/表格）不能参与 Morph 插值")
-            if shape is not None and track.get("convert_pictures", True):
-                is_pic = shape._element.tag == qn("p:pic")
-                tag_local = shape._element.tag.rsplit("}", 1)[-1]
+            if matched_shapes and track.get("convert_pictures", True):
+                is_pic = any(sh._element.tag == qn("p:pic") for sh in matched_shapes)
+                tags = sorted({sh._element.tag.rsplit("}", 1)[-1] for sh in matched_shapes})
                 add(f"track_{name}_p{index:02d}_not_pic", not is_pic,
-                    f"p:{tag_local}" if not is_pic else "still p:pic — Morph 不会插值几何")
+                    ",".join(f"p:{t}" for t in tags) if not is_pic else "still p:pic — Morph 不会插值几何")
 
         for index in slides[1:]:
             add(f"track_{name}_p{index:02d}_is_morph_destination",
@@ -460,12 +460,77 @@ def audit(plan, deck=None, plan_path=None, use_com=True, inspect_path=None,
         print("[warn] 已跳过 COM 检查：本次只做了结构验收，结论不完整")
         return checks
 
+    # 优先复用 inspect.json 中带 sha256 校验的 COM 快照，避免重复冷启动 PowerPoint COM
+    snap_slides = None
+    if inspect_path and os.path.isfile(inspect_path):
+        try:
+            insp_data = load_json(inspect_path)
+            snap = insp_data.get("comSnapshot") if isinstance(insp_data, dict) else None
+            if (isinstance(snap, dict)
+                    and snap.get("deckSha256")
+                    and snap.get("deckSha256") == _file_sha256(deck)
+                    and isinstance(snap.get("slides"), list)
+                    and len(snap["slides"]) == count):
+                snap_slides = {int(s["slide"]): s for s in snap["slides"] if isinstance(s, dict)}
+        except Exception:
+            snap_slides = None
+
+    if snap_slides is not None:
+        duration = float(plan.get("duration", 1.0))
+        for index in morph_slides:
+            sdata = snap_slides.get(index) or {}
+            entry = sdata.get("entryEffect")
+            got_duration = sdata.get("duration")
+            add(f"com_p{index:02d}_morph_entry", entry == MORPH_EFFECT,
+                f"EntryEffect={entry} expect={MORPH_EFFECT} (cached)")
+            add(f"com_p{index:02d}_duration",
+                got_duration is not None and abs(float(got_duration) - duration) <= 0.06,
+                f"{float(got_duration):.2f}s expect={duration:.2f}s (cached)" if got_duration is not None
+                else f"missing expect={duration:.2f}s")
+
+        for track in tracks:
+            name = track["name"]
+            members = sorted(int(k) for k in track["members"])
+            if not members:
+                add(f"track_{name}_members", False, "members 为空")
+                continue
+            first = members[0]
+            has_source = False
+            if first > 1:
+                prev_shapes = (snap_slides.get(first - 1) or {}).get("shapes") or []
+                has_source = name in prev_shapes
+            for index in members:
+                if index not in morph_slides:
+                    continue
+                effs = (snap_slides.get(index) or {}).get("effects") or []
+                names = [str(e.get("shape", "")) for e in effs]
+                has_effect = name in names
+                if index == first and not has_source:
+                    add(f"com_p{index:02d}_{name}_chain_start_entrance", has_effect,
+                        "有入场" if has_effect
+                        else "链起点没有入场，会以终态突然出现；用 add_entrances 补一个")
+                elif index == first and has_source:
+                    add(f"com_p{index:02d}_{name}_no_entrance", not has_effect,
+                        "clean" if not has_effect else "首成员上一页已有源，不应再补入场")
+                elif has_effect and (index, name) not in added:
+                    add(f"com_p{index:02d}_{name}_no_entrance", False,
+                        "目标端仍有入场动画，会让平滑接不住")
+                else:
+                    add(f"com_p{index:02d}_{name}_no_entrance", True, "clean")
+
+        trigger_bad = []
+        for index in morph_slides:
+            for e in (snap_slides.get(index) or {}).get("effects") or []:
+                if int(e.get("trigger", 0)) != 2:
+                    trigger_bad.append(f"p{index}:{e.get('shape')}")
+        add("com_triggers_with_previous", not trigger_bad,
+            "clean" if not trigger_bad else "; ".join(trigger_bad[:6]))
+        return checks
+
     try:
         import com_utils
-        app, had_open = com_utils.acquire_powerpoint()
-        pres = None
-        try:
-            pres = app.Presentations.Open(deck, WithWindow=False, ReadOnly=True)
+        with com_utils.PowerPointSession() as session:
+            pres = session.open_presentation(deck, read_only=True, with_window=False)
             duration = float(plan.get("duration", 1.0))
 
             for index in morph_slides:
@@ -521,16 +586,7 @@ def audit(plan, deck=None, plan_path=None, use_com=True, inspect_path=None,
                         trigger_bad.append(f"p{index}:{effect.Shape.Name}")
             add("com_triggers_with_previous", not trigger_bad,
                 "clean" if not trigger_bad else "; ".join(trigger_bad[:6]))
-        finally:
-            if pres is not None:
-                try:
-                    pres.Close()
-                except Exception:
-                    pass
-            try:
-                com_utils.safe_quit_powerpoint(app, had_open)
-            except Exception:
-                pass
+            session.close_presentation(pres)
     except Exception as exc:
         add("com_checks", False, f"PowerPoint COM 不可用：{exc}")
 

@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import glob
 import os
+import pathlib
 import re
 import shutil
 import subprocess
@@ -33,9 +34,10 @@ import tempfile
 from PIL import Image, ImageChops
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:  # 允许直接执行本脚本时导入同目录的 safeio
+if _HERE not in sys.path:  # 允许直接执行本脚本时导入同目录的 safeio / qa_common
     sys.path.insert(0, _HERE)
 
+import qa_common  # noqa: E402
 import safeio  # noqa: E402  （必须先补 sys.path）
 
 _DEFAULT_SOFFICE = r"C:\Program Files\LibreOffice\program\soffice.com"
@@ -68,9 +70,12 @@ SOFFICE = resolve_soffice() or _DEFAULT_SOFFICE
 # 也不会和渲染产物混在一起（F62）。
 _DIFF_SUBDIR = "diff"
 
-# 验收四态（契约 §4.1）。
-PASS, FAIL, INCOMPLETE, EXEMPT = "PASS", "FAIL", "INCOMPLETE", "EXEMPT"
-_STATUSES = (PASS, FAIL, INCOMPLETE, EXEMPT)
+# 验收四态（共享 qa_common）。
+PASS = qa_common.PASS
+FAIL = qa_common.FAIL
+INCOMPLETE = qa_common.INCOMPLETE
+EXEMPT = qa_common.EXEMPT
+_STATUSES = qa_common.VALID_STATUSES
 
 
 class RenderQAError(RuntimeError):
@@ -87,34 +92,14 @@ def add(name, ok, detail="", *, required=True):
 
 def add_status(name, status, detail="", *, required=True, exempt_reason=None):
     """登记一个检查项；status 非法时抛 ValueError。"""
-    if status not in _STATUSES:
-        raise ValueError(f"非法检查状态：{status!r}（可选 {_STATUSES}）")
-    return {
-        "name": name,
-        "status": status,
-        "ok": status in (PASS, EXEMPT),
-        "detail": detail,
-        "required": bool(required),
-        "exemptReason": exempt_reason,
-    }
+    return qa_common.make_check(
+        name, status, detail, required=required, exempt_reason=exempt_reason
+    )
 
 
 def summarize(checks):
     """计算 failed/incomplete/exempt/requiredMissing/deliverable。"""
-    failed = sum(1 for check in checks if check.get("status") == FAIL)
-    incomplete = sum(1 for check in checks if check.get("status") == INCOMPLETE)
-    exempt = sum(1 for check in checks if check.get("status") == EXEMPT)
-    required_missing = [
-        check.get("name") for check in checks
-        if check.get("required") and check.get("status") == INCOMPLETE
-    ]
-    return {
-        "failed": failed,
-        "incomplete": incomplete,
-        "exempt": exempt,
-        "requiredMissing": required_missing,
-        "deliverable": failed == 0 and not required_missing,
-    }
+    return qa_common.summarize_checks(checks)
 
 
 # ---------------------------------------------------------------- 渲染引擎
@@ -124,7 +109,6 @@ def _powerpoint_pdf(deck, outdir):
     """用 PowerPoint COM 导出 PDF；失败抛 RenderQAError，不切换引擎。"""
     try:
         import com_utils
-        app, had_open = com_utils.acquire_powerpoint()
     except ImportError as exc:
         raise RenderQAError(
             "PowerPoint 渲染需要 pywin32（pip install pywin32）；"
@@ -133,29 +117,19 @@ def _powerpoint_pdf(deck, outdir):
     deck = os.path.abspath(deck)
     outdir = os.path.abspath(outdir)
     pdf = os.path.join(outdir, "deck.pdf")
-    pres = None
-    primary = None
     try:
-        pres = app.Presentations.Open(deck, WithWindow=False, ReadOnly=True)
-        pres.SaveAs(pdf, 32)  # 32 = ppSaveAsPDF
-    except Exception as exc:  # COM 边界：转成带上下文的错误
-        primary = exc
-
-    cleanup_errors = []
-    if pres is not None:
-        try:
-            pres.Close()
-        except Exception as exc:  # COM 边界
-            cleanup_errors.append(f"关闭演示文稿失败：{exc}")
-    try:
-        com_utils.safe_quit_powerpoint(app, had_open)
-    except Exception as exc:  # COM 边界
-        cleanup_errors.append(f"退出 PowerPoint 失败：{exc}")
-
-    if primary is not None:
-        raise RenderQAError(f"PowerPoint 导出 PDF 失败：{primary}") from primary
-    if cleanup_errors:
-        raise RenderQAError("PowerPoint 清理失败：" + "；".join(cleanup_errors))
+        with com_utils.PowerPointSession() as session:
+            pres = session.open_presentation(deck, read_only=True, with_window=False)
+            pres.SaveAs(pdf, 32)  # 32 = ppSaveAsPDF
+            session.close_presentation(pres)
+    except ImportError as exc:
+        raise RenderQAError(
+            "PowerPoint 渲染需要 pywin32（pip install pywin32）；"
+            "确实要走 LibreOffice 请显式传 --engine libreoffice") from exc
+    except Exception as exc:
+        raise RenderQAError(
+            f"PowerPoint COM 导出 PDF 失败：{exc}（若本机未安装桌面版 PowerPoint，可显式传 --engine libreoffice）"
+        ) from exc
     if not os.path.isfile(pdf):
         raise RenderQAError(f"PowerPoint 没有生成 PDF：{pdf}")
     return pdf
@@ -168,17 +142,35 @@ def _libreoffice_pdf(deck, outdir):
         raise RenderQAError(
             f"未找到 LibreOffice（soffice）；请安装 LibreOffice 或将 soffice 加入 PATH（默认路径：{SOFFICE}）"
         )
+    profile_dir = os.path.join(outdir, ".lo-profile")
+    os.makedirs(profile_dir, exist_ok=True)
+    profile_uri = pathlib.Path(os.path.abspath(profile_dir)).as_uri()
     result = subprocess.run(
-        [soffice, "--headless", "--convert-to", "pdf", "--outdir", outdir, deck],
-        check=False, capture_output=True, timeout=600)
+        [
+            soffice,
+            f"-env:UserInstallation={profile_uri}",
+            "--headless",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            outdir,
+            deck,
+        ],
+        check=False,
+        capture_output=True,
+        timeout=600,
+    )
     if result.returncode != 0:
         stderr = (result.stderr or b"").decode("utf-8", "replace").strip()
         raise RenderQAError(
             f"LibreOffice 退出码 {result.returncode}：{stderr[-500:] or '无 stderr'}")
-    pdf = os.path.join(outdir, os.path.splitext(os.path.basename(deck))[0] + ".pdf")
-    if not os.path.isfile(pdf):
-        raise RenderQAError(f"LibreOffice 没有生成 PDF：{pdf}")
-    return pdf
+    raw_pdf = os.path.join(outdir, os.path.splitext(os.path.basename(deck))[0] + ".pdf")
+    if not os.path.isfile(raw_pdf):
+        raise RenderQAError(f"LibreOffice 没有生成 PDF：{raw_pdf}")
+    norm_pdf = os.path.join(outdir, "deck.pdf")
+    if os.path.abspath(raw_pdf) != os.path.abspath(norm_pdf):
+        safeio._replace_with_retry(raw_pdf, norm_pdf)
+    return norm_pdf
 
 
 def _pdf_to_pngs(pdf, staging, dpi):
@@ -215,7 +207,7 @@ def _pdf_to_pngs(pdf, staging, dpi):
 def _publish(staging, outdir, png_paths, pdf):
     """把 staging 里的成品发布到 outdir。
 
-    先覆盖同名 PNG（``os.replace`` 原子替换），再删除本轮没有覆盖到的旧
+    先覆盖同名 PNG（``safeio._replace_with_retry`` 原子替换），再删除本轮没有覆盖到的旧
     ``slide-*.png``；这样任何时刻目录里都保留一套完整的页面图。
     """
     published = []
@@ -223,13 +215,13 @@ def _publish(staging, outdir, png_paths, pdf):
     for path in png_paths:
         name = os.path.basename(path)
         target = os.path.join(outdir, name)
-        os.replace(path, target)
+        safeio._replace_with_retry(path, target)
         published.append(target)
         new_names.add(name)
     for old in glob.glob(os.path.join(outdir, "slide-*.png")):
         if os.path.basename(old) not in new_names:
             os.remove(old)
-    os.replace(pdf, os.path.join(outdir, os.path.basename(pdf)))
+    safeio._replace_with_retry(pdf, os.path.join(outdir, os.path.basename(pdf)))
     # 上一轮的差异图对应当前 deck 的旧版本，发布新图时一并清掉（F62）。
     for old in glob.glob(os.path.join(outdir, _DIFF_SUBDIR, "diff-*.png")):
         os.remove(old)
@@ -436,7 +428,15 @@ def main(argv=None):
     args = _parse_args(argv)
     checks = []
 
-    # baseline 与 out 是同一目录时，渲染会先覆盖基线，比对必然「相同」。
+    if args.json:
+        try:
+            safeio.require_distinct([(args.deck, args.json)], context="render_qa --deck/--json")
+        except safeio.SafeIOError as exc:
+            print(f"[fail] {exc}")
+            checks.append(add_status("json_distinct", FAIL, str(exc)))
+            return 1
+
+    # baseline 与 out 是同一目录时，渲染会先覆盖基线，比对必然「相同」；同时先校验基线存在且非空，避免白渲染。
     if args.baseline:
         try:
             conflict = safeio.same_path(args.baseline, args.out)
@@ -447,6 +447,11 @@ def main(argv=None):
         if conflict:
             print(f"[fail] {detail}")
             checks.append(add_status("baseline_distinct", FAIL, detail))
+            return _finish(args, checks)
+        if not os.path.isdir(args.baseline) or not glob.glob(os.path.join(args.baseline, "slide-*.png")):
+            detail = f"--baseline 目录不存在或不含 slide-*.png：{args.baseline}"
+            print(f"[fail] {detail}")
+            checks.append(add_status("baseline_valid", FAIL, detail))
             return _finish(args, checks)
 
     try:

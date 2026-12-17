@@ -308,14 +308,38 @@ def _compare_details(frame, static_path):
     rh = max(1, int(round(sh * scale)))
 
     ref = np.asarray(static.resize((320, 180), Image.BILINEAR), dtype=np.float32)
+    # 粗到细两阶段搜索：先按步长 8 定位最优区，再在 ±8 范围内步长 2 精搜（速度提升约 8×）
+    coarse_xs = xs[::4] or xs
+    if xs and coarse_xs[-1] != xs[-1]:
+        coarse_xs = list(coarse_xs) + [xs[-1]]
+    coarse_ys = ys[::4] or ys
+    if ys and coarse_ys[-1] != ys[-1]:
+        coarse_ys = list(coarse_ys) + [ys[-1]]
+
     best = None
-    for y in ys:
-        for x in xs:
+    best_xy = (xs[0] if xs else 0, ys[0] if ys else 0)
+    for y in coarse_ys:
+        for x in coarse_xs:
             crop = frame.crop((x, y, x + rw, y + rh)).convert("RGB")
             thumb = np.asarray(crop.resize((320, 180), Image.BILINEAR), dtype=np.float32)
             mean = float(np.abs(thumb - ref).mean())
             if best is None or mean < best[0]:
                 best = (mean, crop)
+                best_xy = (x, y)
+
+    bx, by = best_xy
+    fine_xs = [x for x in xs if abs(x - bx) <= 8]
+    fine_ys = [y for y in ys if abs(y - by) <= 8]
+    for y in fine_ys:
+        for x in fine_xs:
+            if (x, y) == best_xy:
+                continue
+            crop = frame.crop((x, y, x + rw, y + rh)).convert("RGB")
+            thumb = np.asarray(crop.resize((320, 180), Image.BILINEAR), dtype=np.float32)
+            mean = float(np.abs(thumb - ref).mean())
+            if best is None or mean < best[0]:
+                best = (mean, crop)
+                best_xy = (x, y)
     crop = best[1] if best is not None else frame.resize(static.size, Image.BILINEAR)
 
     big = crop.resize(static.size, Image.BILINEAR)
@@ -720,6 +744,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="非 Morph 页也计算位移残差，仅用于阈值校准")
     ap.add_argument("--morph-burst-s", type=float, default=MORPH_TIGHT_S,
                     help="Morph 窗口内不 sleep 的秒数（默认 %.1f）" % MORPH_TIGHT_S)
+    ap.add_argument("--warn-only", action="store_true",
+                    help="仅告警模式：entrance_ok/morph_ok 为 False 时不计入 failures 与非零退出码")
     args = ap.parse_args(argv)
 
     deck, out = os.path.abspath(args.deck), os.path.abspath(args.out)
@@ -753,238 +779,259 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[fail] 需要 pywin32（win32com）才能抓帧：{exc!r}")
         return 1
 
-    app = pres = show = None
-    had_open = False
+    show = None
     try:
         os.makedirs(out, exist_ok=True)
         mp._enable_dpi_awareness()
-        app, had_open = com_utils.acquire_powerpoint()
-        app.Visible = True
-        pres = app.Presentations.Open(deck, WithWindow=True, ReadOnly=True)
-        total = int(pres.Slides.Count)
-        # 先校验 --slides 再 Run()：越界/倒序/空结果不能等到“采了 0 页”才暴露（F72）。
-        targets = parse_slides(args.slides, total)
-        settings = pres.SlideShowSettings
-        settings.ShowType = 1
-        show = settings.Run()
-        show_started = time.monotonic()
-        hwnd = _poll_show_window(show_started)
-        rect = screen_rect(hwnd)
-
-        for target in targets:
-            notes = []
-            entry = duration = None
-            transition_error = None
-            if target == 1:
-                # Run() 后立即开始抓帧；只有窗口出现得较晚、入场可能已播完时才
-                # GotoSlide(1) 重放（COM 1-based），保证 before.png 是起始帧。
-                if time.monotonic() - show_started >= FIRST_REPLAY_AFTER_S:
-                    show.View.GotoSlide(1)
-                    rect = screen_rect(hwnd)
-                    notes.append("窗口出现较晚，GotoSlide(1) 后重放第 1 页入场")
-                frames = burst(rect, args.capture, args.interval, hwnd=hwnd)
-                before = frames[0][1] if frames else grab(rect)
-            else:
-                entry, duration, transition_error = read_transition(pres, target)
-                show.View.GotoSlide(target - 1)
-                if not mp._wait_position(show.View, target - 1):
-                    raise ProbeError(f"无法定位到第 {target - 1} 页", slide=target)
-                time.sleep(args.settle)
-                rect = screen_rect(hwnd)
-                before = grab(rect)
-                show.View.Next()
-                tight = args.morph_burst_s if (
-                    entry == MORPH_EFFECT or args.motion_calibrate) else 0.0
-                frames = burst(rect, args.capture, args.interval, hwnd=hwnd,
-                               tight_s=tight)
-                # 复核“下一页”是否真的停在目标页（F71）：多跳/没翻页时抓的是错页。
-                landing = _landing_error(show, target)
-                if landing is not None:
-                    raise ProbeError(f"p{target:02d} {landing}", slide=target)
-            time.sleep(0.9)
+        with com_utils.PowerPointSession() as session:
+            session.app.Visible = True
+            pres = session.open_presentation(deck, read_only=True, with_window=True)
+            total = int(pres.Slides.Count)
+            # 先校验 --slides 再 Run()：越界/倒序/空结果不能等到“采了 0 页”才暴露（F72）。
+            targets = parse_slides(args.slides, total)
+            settings = pres.SlideShowSettings
+            settings.ShowType = 1
+            try:
+                settings.ShowPresenterView = 0
+            except Exception:
+                pass
+            show = settings.Run()
+            show_started = time.monotonic()
+            hwnd = _poll_show_window(show_started)
             rect = screen_rect(hwnd)
-            final = grab(rect)
 
-            folder = os.path.join(out, f"slide-{target:02d}")
-            os.makedirs(folder, exist_ok=True)
-            before.save(os.path.join(folder, "before.png"))
-            final.save(os.path.join(folder, "final.png"))
-            arrays = []
-            for i, (_, im) in enumerate(frames, 1):
-                im.save(os.path.join(folder, f"frame-{i:02d}.png"))
-                arrays.append(gray(im))
-            mp._contact([("before", before)] + [(f"{s}ms", im) for s, im in frames]
-                        + [("final", final)], os.path.join(folder, "contact.png"), columns=5)
-
-            stamps = [s for s, _ in frames]
-            flag_pairs = [frame_flags(im, final) for _, im in frames]
-            white = sum(1 for is_white, _ in flag_pairs if is_white)
-            blank = sum(1 for _, is_blank in flag_pairs if is_blank)
-            skip_phase = [bool(is_white or is_blank)
-                          for is_white, is_blank in flag_pairs]
-            changed, last = [], 0
-            for i in range(1, len(arrays)):
-                pct = float((np.abs(arrays[i] - arrays[i - 1]) > 12).mean() * 100)
-                changed.append(pct)
-                if pct > CHANGE_PCT:
-                    last = stamps[i]
-            bg, fg = gray(before), (arrays[-1] if arrays else gray(final))
-            mid = 0
-            for a in arrays:
-                if (float((np.abs(a - bg) > 12).mean() * 100) > 2.0
-                        and float((np.abs(a - fg) > 12).mean() * 100) > 2.0):
-                    mid += 1
-
-            nchanged = sum(1 for c in changed if c > CHANGE_PCT)
-            first_delay = spec_delays.get(target) if spec_delays is not None else None
-            motion_scope = entry == MORPH_EFFECT or args.motion_calibrate
-            window_start = window_end = None
-            window_frames = 0
-            motion_frames = residual_max = residual_mean = None
-            phase_peak_median = phase_peak_max = None
-            phase_pairs = 0
-            motion_expected = motion_ok = contaminated = None
-            entrance_changed = nchanged
-            motion_error = False
-            if motion_scope:
-                window_start, window_end, contaminated = motion_window(
-                    stamps, changed, duration, first_delay)
-                if spec_delays is not None and first_delay is None:
-                    contaminated = False
-                indices = [i for i, stamp in enumerate(stamps)
-                           if window_start <= stamp <= window_end]
-                window_frames = len(indices)
-                end_index = next((i for i, stamp in enumerate(stamps)
-                                  if stamp >= window_end), None)
-                end_frame = frames[end_index][1] if end_index is not None else final
-                residuals = blend_residuals(
-                    before, end_frame, [arrays[i] for i in indices])
-                if residuals:
-                    residual_max = max(residuals)
-                    residual_mean = sum(residuals) / len(residuals)
-                residual_map = {index: value
-                                for index, value in zip(indices, residuals)}
-                phase_peak_median, phase_peak_max, motion_frames, phase_pairs = \
-                    morph_phase_motion(arrays, indices, skip_phase, residual_map)
-                if target > 1:
+            for target in targets:
+                notes = []
+                entry = duration = None
+                transition_error = None
+                if target == 1:
+                    # Run() 后立即开始抓帧；只有窗口出现得较晚、入场可能已播完时才
+                    # GotoSlide(1) 重放（COM 1-based），保证 before.png 是起始帧。
+                    if time.monotonic() - show_started >= FIRST_REPLAY_AFTER_S:
+                        show.View.GotoSlide(1)
+                        rect = screen_rect(hwnd)
+                        notes.append("窗口出现较晚，GotoSlide(1) 后重放第 1 页入场")
+                    frames = burst(rect, args.capture, args.interval, hwnd=hwnd)
+                    before = frames[0][1] if frames else grab(rect)
+                else:
+                    entry, duration, transition_error = read_transition(pres, target)
+                    cur_pos = None
                     try:
-                        prev_boxes = slide_shape_boxes(pres, target - 1)
-                        cur_boxes = slide_shape_boxes(pres, target)
-                        slide_w = float(pres.PageSetup.SlideWidth)
-                        slide_h = float(pres.PageSetup.SlideHeight)
-                        motion_expected, pairs, max_shift = morph_motion_expected(
-                            prev_boxes, cur_boxes, slide_w, slide_h)
-                        notes.append(
-                            f"Morph 同名形状 {pairs} 对，最大位移/缩放 {max_shift:.4f}")
-                    except ProbeError as exc:
-                        notes.append(str(exc))
-                        _record_failure(metrics, target, str(exc))
-                        motion_expected = None
-                        motion_ok = False
-                        motion_error = True
-                else:
-                    notes.append("第 1 页无前页，跳过 Morph 形状位移比对")
-                if motion_ok is None:
-                    motion_ok = judge_morph_motion_ok(
-                        motion_expected, window_frames, motion_frames, contaminated)
-                entrance_changed = sum(
-                    1 for i in range(1, len(stamps))
-                    if changed[i - 1] > CHANGE_PCT and stamps[i] > window_end)
+                        cur_pos = int(show.View.CurrentShowPosition)
+                    except Exception:
+                        cur_pos = None
+                    if cur_pos != target - 1:
+                        show.View.GotoSlide(target - 1)
+                        if not mp._wait_position(show.View, target - 1):
+                            raise ProbeError(f"无法定位到第 {target - 1} 页", slide=target)
+                        time.sleep(args.settle)
+                    rect = screen_rect(hwnd)
+                    before = grab(rect)
+                    show.View.Next()
+                    tight = args.morph_burst_s if (
+                        entry == MORPH_EFFECT or args.motion_calibrate) else 0.0
+                    frames = burst(rect, args.capture, args.interval, hwnd=hwnd,
+                                   tight_s=tight)
+                    # 复核“下一页”是否真的停在目标页（F71）：多跳/没翻页时抓的是错页。
+                    landing = _landing_error(show, target)
+                    if landing is not None:
+                        raise ProbeError(f"p{target:02d} {landing}", slide=target)
+                time.sleep(0.9)
+                rect = screen_rect(hwnd)
+                final = grab(rect)
 
-            smean = spct = missing = None
-            static_bad = False
-            static_missing = False
-            if args.static:
-                static_path = os.path.join(args.static, f"slide-{target:02d}.png")
-                if not os.path.exists(static_path):
-                    # 显式给了 --static 却缺该页静态图：末帧比对无法执行，属缺证据，
-                    # 不得当 PASS（F70）。登记失败并让 entrance_ok 为 False。
-                    static_missing = True
-                    message = f"缺少静态图 {static_path}，末帧比对无法执行"
-                    notes.append(message)
-                    _record_failure(metrics, target, message)
-                    print(f"[fail] p{target:02d} {message}")
-                else:
-                    details, reason = _compare_details(final, static_path)
-                    if details is None:
-                        static_bad = True
-                        message = f"静态图不可用（{reason}），按失败处理"
+                folder = os.path.join(out, f"slide-{target:02d}")
+                os.makedirs(folder, exist_ok=True)
+                before.save(os.path.join(folder, "before.png"))
+                final.save(os.path.join(folder, "final.png"))
+                arrays = []
+                for i, (_, im) in enumerate(frames, 1):
+                    im.save(os.path.join(folder, f"frame-{i:02d}.png"))
+                    arrays.append(gray(im))
+                mp._contact([("before", before)] + [(f"{s}ms", im) for s, im in frames]
+                            + [("final", final)], os.path.join(folder, "contact.png"), columns=5)
+
+                stamps = [s for s, _ in frames]
+                flag_pairs = [frame_flags(im, final) for _, im in frames]
+                white = sum(1 for is_white, _ in flag_pairs if is_white)
+                blank = sum(1 for _, is_blank in flag_pairs if is_blank)
+                skip_phase = [bool(is_white or is_blank)
+                              for is_white, is_blank in flag_pairs]
+                changed, last = [], 0
+                for i in range(1, len(arrays)):
+                    pct = float((np.abs(arrays[i] - arrays[i - 1]) > 12).mean() * 100)
+                    changed.append(pct)
+                    if pct > CHANGE_PCT:
+                        last = stamps[i]
+                bg, fg = gray(before), (arrays[-1] if arrays else gray(final))
+                mid = 0
+                for a in arrays:
+                    if (float((np.abs(a - bg) > 12).mean() * 100) > 2.0
+                            and float((np.abs(a - fg) > 12).mean() * 100) > 2.0):
+                        mid += 1
+
+                nchanged = sum(1 for c in changed if c > CHANGE_PCT)
+                first_delay = spec_delays.get(target) if spec_delays is not None else None
+                motion_scope = entry == MORPH_EFFECT or args.motion_calibrate
+                window_start = window_end = None
+                window_frames = 0
+                motion_frames = residual_max = residual_mean = None
+                phase_peak_median = phase_peak_max = None
+                phase_pairs = 0
+                motion_expected = motion_ok = contaminated = None
+                entrance_changed = nchanged
+                motion_error = False
+                if motion_scope:
+                    window_start, window_end, contaminated = motion_window(
+                        stamps, changed, duration, first_delay)
+                    if spec_delays is not None and first_delay is None:
+                        contaminated = False
+                    indices = [i for i, stamp in enumerate(stamps)
+                               if window_start <= stamp <= window_end]
+                    window_frames = len(indices)
+                    end_index = next((i for i, stamp in enumerate(stamps)
+                                      if stamp >= window_end), None)
+                    end_frame = frames[end_index][1] if end_index is not None else final
+                    residuals = blend_residuals(
+                        before, end_frame, [arrays[i] for i in indices])
+                    if residuals:
+                        residual_max = max(residuals)
+                        residual_mean = sum(residuals) / len(residuals)
+                    residual_map = {index: value
+                                    for index, value in zip(indices, residuals)}
+                    phase_peak_median, phase_peak_max, motion_frames, phase_pairs = \
+                        morph_phase_motion(arrays, indices, skip_phase, residual_map)
+                    if target > 1:
+                        try:
+                            prev_boxes = slide_shape_boxes(pres, target - 1)
+                            cur_boxes = slide_shape_boxes(pres, target)
+                            slide_w = float(pres.PageSetup.SlideWidth)
+                            slide_h = float(pres.PageSetup.SlideHeight)
+                            motion_expected, pairs, max_shift = morph_motion_expected(
+                                prev_boxes, cur_boxes, slide_w, slide_h)
+                            notes.append(
+                                f"Morph 同名形状 {pairs} 对，最大位移/缩放 {max_shift:.4f}")
+                        except ProbeError as exc:
+                            notes.append(str(exc))
+                            _record_failure(metrics, target, str(exc))
+                            motion_expected = None
+                            motion_ok = False
+                            motion_error = True
+                    else:
+                        notes.append("第 1 页无前页，跳过 Morph 形状位移比对")
+                    if motion_ok is None:
+                        motion_ok = judge_morph_motion_ok(
+                            motion_expected, window_frames, motion_frames, contaminated)
+                    entrance_changed = sum(
+                        1 for i in range(1, len(stamps))
+                        if changed[i - 1] > CHANGE_PCT and stamps[i] > window_end)
+
+                smean = spct = missing = None
+                static_bad = False
+                static_missing = False
+                if args.static:
+                    static_path = os.path.join(args.static, f"slide-{target:02d}.png")
+                    if not os.path.exists(static_path):
+                        static_missing = True
+                        message = f"缺少静态图 {static_path}，末帧比对无法执行"
                         notes.append(message)
                         _record_failure(metrics, target, message)
                         print(f"[fail] p{target:02d} {message}")
                     else:
-                        smean, spct = details["mean"], details["pct"]
-                        missing = details["missing_pct"]
-                        if missing >= MISSING_REGION_LIMIT:
-                            notes.append(f"末帧与静态图有 {missing:.2f}% 的整块缺失区域")
-            if transition_error:
-                notes.append(f"切换类型读取失败：{transition_error}（按非 Morph 处理）")
+                        details, reason = _compare_details(final, static_path)
+                        if details is None:
+                            static_bad = True
+                            message = f"静态图不可用（{reason}），按失败处理"
+                            notes.append(message)
+                            _record_failure(metrics, target, message)
+                            print(f"[fail] p{target:02d} {message}")
+                        else:
+                            smean, spct = details["mean"], details["pct"]
+                            missing = details["missing_pct"]
+                            if missing >= MISSING_REGION_LIMIT:
+                                notes.append(f"末帧与静态图有 {missing:.2f}% 的整块缺失区域")
+                if transition_error:
+                    notes.append(f"切换类型读取失败：{transition_error}（按非 Morph 处理）")
 
-            entrance, _morph_ms, enotes = entrance_duration(
-                last, entry, duration, args.morph_ms)
-            notes.extend(enotes)
-            item = {
-                "slide": target, "frames": len(arrays), "blank_frames": blank,
-                "white_frames": white, "changed_frames": nchanged,
-                "last_change_ms": last, "entrance_ms": entrance,
-                "entrance_changed_frames": entrance_changed,
-                "morph_intermediate": mid,
-                "morph_window_start_ms": window_start,
-                "morph_window_end_ms": window_end,
-                "morph_window_frames": window_frames,
-                "morph_motion_expected": motion_expected,
-                "morph_motion_frames": motion_frames,
-                "morph_phase_peak_median": phase_peak_median,
-                "morph_phase_peak_max": phase_peak_max,
-                "morph_phase_pairs": phase_pairs,
-                "morph_blend_residual_max": residual_max,
-                "morph_blend_residual_mean": residual_mean,
-                "morph_motion_ok": motion_ok,
-                "morph_window_contaminated": contaminated,
-                "final_vs_static_mean": smean, "final_vs_static_pct": spct,
-                "static_missing": static_missing,
-                "transition_entry": entry, "transition_ms": duration,
-                "notes": notes,
-            }
-            item["entrance_ok"] = judge_entrance(
-                item, missing_pct=missing, static_bad=static_bad)
-            if static_missing:
-                item["entrance_ok"] = False
-            item["morph_ok"] = judge_morph(target, entry, mid, blank, white)
+                entrance, _morph_ms, enotes = entrance_duration(
+                    last, entry, duration, args.morph_ms)
+                notes.extend(enotes)
+                item = {
+                    "slide": target, "frames": len(arrays), "blank_frames": blank,
+                    "white_frames": white, "changed_frames": nchanged,
+                    "last_change_ms": last, "entrance_ms": entrance,
+                    "entrance_changed_frames": entrance_changed,
+                    "morph_intermediate": mid,
+                    "morph_window_start_ms": window_start,
+                    "morph_window_end_ms": window_end,
+                    "morph_window_frames": window_frames,
+                    "morph_motion_expected": motion_expected,
+                    "morph_motion_frames": motion_frames,
+                    "morph_phase_peak_median": phase_peak_median,
+                    "morph_phase_peak_max": phase_peak_max,
+                    "morph_phase_pairs": phase_pairs,
+                    "morph_blend_residual_max": residual_max,
+                    "morph_blend_residual_mean": residual_mean,
+                    "morph_motion_ok": motion_ok,
+                    "morph_window_contaminated": contaminated,
+                    "final_vs_static_mean": smean, "final_vs_static_pct": spct,
+                    "static_missing": static_missing,
+                    "transition_entry": entry, "transition_ms": duration,
+                    "notes": notes,
+                }
+                item["entrance_ok"] = judge_entrance(
+                    item, missing_pct=missing, static_bad=static_bad)
+                if static_missing:
+                    item["entrance_ok"] = False
+                item["morph_ok"] = judge_morph(target, entry, mid, blank, white)
 
-            strict_gate = strict_motion and entry == MORPH_EFFECT
-            if strict_gate and not motion_error:
-                if motion_ok is False:
-                    _record_failure(
-                        metrics, target,
-                        f"morph_motion_ok=False（窗口 {window_frames} 帧，"
-                        f"运动帧 {motion_frames}）")
-                elif motion_ok is None and motion_expected is True:
-                    _record_failure(
-                        metrics, target,
-                        f"morph_motion_ok=null（窗口 {window_frames} 帧，"
-                        f"运动帧 {motion_frames}，contaminated={contaminated}）")
+                if not args.warn_only:
+                    if not item["entrance_ok"] and not static_missing and not static_bad:
+                        _record_failure(
+                            metrics, target,
+                            f"entrance_ok=False（blank={blank} white={white} changed={nchanged} "
+                            f"entrance={entrance}ms static_mean={smean} static_pct={spct} missing={missing}）",
+                        )
+                    if not item["morph_ok"]:
+                        _record_failure(
+                            metrics, target,
+                            f"morph_ok=False（entry={entry} mid={mid} blank={blank} white={white}）",
+                        )
 
-            metrics["captured_slides"].append(item)
-            _write_metrics(path, metrics)
-            tag_ok = item["entrance_ok"] and item["morph_ok"]
-            if strict_gate and motion_ok is not True:
-                tag_ok = False
-            tag = "[ok]" if tag_ok else "[warn]"
-            print(f"{tag} p{target:02d} 变化 {nchanged:2d}/{len(arrays)} · 入场 {entrance:4d}ms · "
-                  f"中间帧 {mid:2d} · 末帧/静态 {smean} · 白帧 {white} · 空白 {blank} · "
-                  f"切换 {entry} · ok={item['entrance_ok']}/{item['morph_ok']}")
-            if motion_scope:
-                print(f"[motion] p{target:02d} 窗口 {window_start}-{window_end}ms "
-                      f"{window_frames}帧 · 位相帧 {motion_frames}/{phase_pairs} · "
-                      f"位相峰 {phase_peak_median} · 残差 {residual_max} · "
-                      f"expected={motion_expected} contaminated={contaminated} "
-                      f"ok={motion_ok}")
-            for note in notes:
-                print(f"[warn] p{target:02d} {note}")
+                strict_gate = strict_motion and entry == MORPH_EFFECT
+                if strict_gate and not motion_error:
+                    if motion_ok is False:
+                        _record_failure(
+                            metrics, target,
+                            f"morph_motion_ok=False（窗口 {window_frames} 帧，"
+                            f"运动帧 {motion_frames}）")
+                    elif motion_ok is None and motion_expected is True:
+                        _record_failure(
+                            metrics, target,
+                            f"morph_motion_ok=null（窗口 {window_frames} 帧，"
+                            f"运动帧 {motion_frames}，contaminated={contaminated}）")
 
-        show.View.Exit()
-        show = None
+                metrics["captured_slides"].append(item)
+                _write_metrics(path, metrics)
+                tag_ok = item["entrance_ok"] and item["morph_ok"]
+                if strict_gate and motion_ok is not True:
+                    tag_ok = False
+                tag = "[ok]" if tag_ok else "[warn]"
+                print(f"{tag} p{target:02d} 变化 {nchanged:2d}/{len(arrays)} · 入场 {entrance:4d}ms · "
+                      f"中间帧 {mid:2d} · 末帧/静态 {smean} · 白帧 {white} · 空白 {blank} · "
+                      f"切换 {entry} · ok={item['entrance_ok']}/{item['morph_ok']}")
+                if motion_scope:
+                    print(f"[motion] p{target:02d} 窗口 {window_start}-{window_end}ms "
+                          f"{window_frames}帧 · 位相帧 {motion_frames}/{phase_pairs} · "
+                          f"位相峰 {phase_peak_median} · 残差 {residual_max} · "
+                          f"expected={motion_expected} contaminated={contaminated} "
+                          f"ok={motion_ok}")
+                for note in notes:
+                    print(f"[warn] p{target:02d} {note}")
+
+            show.View.Exit()
+            show = None
+            session.close_presentation(pres)
     except ProbeError as exc:
         _record_failure(metrics, exc.slide, str(exc))
         print(f"[fail] {exc}")
@@ -994,26 +1041,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[fail] {type(exc).__name__}: {exc}")
         status = 1
     finally:
-        cleanup_errors = []
         if show is not None:
             try:
                 show.View.Exit()
             except Exception as exc:  # noqa: BLE001
-                cleanup_errors.append(f"退出放映失败：{type(exc).__name__}: {exc}")
-        if pres is not None:
-            try:
-                pres.Close()
-            except Exception as exc:  # noqa: BLE001
-                cleanup_errors.append(f"关闭演示文稿失败：{type(exc).__name__}: {exc}")
-        if app is not None:
-            try:
-                com_utils.safe_quit_powerpoint(app, had_open)
-            except Exception as exc:  # noqa: BLE001
-                cleanup_errors.append(f"退出 PowerPoint 失败：{type(exc).__name__}: {exc}")
-        for message in cleanup_errors:
-            print(f"[warn] {message}")
-        if cleanup_errors:
-            status = 1
+                print(f"[warn] 退出放映失败：{type(exc).__name__}: {exc}")
+                status = 1
 
     if metrics.get("failed"):
         status = 1

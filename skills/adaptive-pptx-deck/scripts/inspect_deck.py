@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -21,13 +22,17 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import qa_common  # noqa: E402
 import safeio  # noqa: E402  （本目录已在 sys.path 内）
 
 from pptx import Presentation  # noqa: E402
 from pptx.oxml.ns import qn  # noqa: E402
 
-PASS, FAIL, INCOMPLETE, EXEMPT = "PASS", "FAIL", "INCOMPLETE", "EXEMPT"
-STATUSES = (PASS, FAIL, INCOMPLETE, EXEMPT)
+PASS = qa_common.PASS
+FAIL = qa_common.FAIL
+INCOMPLETE = qa_common.INCOMPLETE
+EXEMPT = qa_common.EXEMPT
+STATUSES = qa_common.VALID_STATUSES
 
 # 依赖 spec 的非 COM 检查：未传 --spec（或 spec 不可用）时登记 INCOMPLETE，
 # 不得静默跳过（REPAIR_CONTRACT.md §4.1 规则 6，F20）。
@@ -73,26 +78,16 @@ _PLACEHOLDER_RE = re.compile(r"^(?:a_bg|c_(?:fig|svg|tbl)\d*)_ph\d*(?:_t)?$")
 
 
 def summarize(checks):
-    """计算四态汇总：failed/incomplete/exempt/requiredMissing/deliverable。
+    """计算四态汇总：failed/incomplete/exempt/requiredMissing/deliverable。"""
+    return qa_common.summarize_checks(checks)
 
-    ``failed`` 只数 FAIL；``incomplete`` 是整数（旧代码按布尔真值判断仍成立）；
-    ``requiredMissing`` 是 required 且 INCOMPLETE 的检查名；
-    ``deliverable = (failed == 0 and not requiredMissing)``（REPAIR_CONTRACT.md §4.2）。
-    """
-    failed = sum(1 for c in checks if c.get("status") == FAIL)
-    incomplete = sum(1 for c in checks if c.get("status") == INCOMPLETE)
-    exempt = sum(1 for c in checks if c.get("status") == EXEMPT)
-    required_missing = [
-        c.get("name") for c in checks
-        if c.get("status") == INCOMPLETE and c.get("required")
-    ]
-    return {
-        "failed": failed,
-        "incomplete": incomplete,
-        "exempt": exempt,
-        "requiredMissing": required_missing,
-        "deliverable": failed == 0 and not required_missing,
-    }
+
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 18), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def load_json(path):
@@ -192,40 +187,65 @@ def _xml_checks(slide):
     return clicks, dangling, invalid
 
 
-def _com_effects(deck):
-    import os
+def _com_snapshot(deck):
+    """单次 PowerPoint COM 只读快照：同时读取每页入场动画、翻页切换与顶层形状名。
+
+    供 inspect_deck 与 morph_audit 复用，避免同一份 deck 在流水线中重复冷启动 PowerPoint。
+    """
     import com_utils
 
-    deck = os.path.abspath(deck)
-    app, had_open = com_utils.acquire_powerpoint()
-    pres = None
-    out = []
-    try:
-        pres = app.Presentations.Open(deck, WithWindow=False, ReadOnly=True)
+    deck_abs = os.path.abspath(deck)
+    effects_all = []
+    slides_snap = []
+    with com_utils.PowerPointSession() as session:
+        pres = session.open_presentation(deck_abs, read_only=True, with_window=False)
         for i in range(1, pres.Slides.Count + 1):
-            seq = pres.Slides(i).TimeLine.MainSequence
+            slide = pres.Slides(i)
+            seq = slide.TimeLine.MainSequence
             items = []
             for k in range(1, seq.Count + 1):
                 eff = seq.Item(k)
                 items.append({
-                    "shape": eff.Shape.Name,
+                    "shape": str(eff.Shape.Name),
                     "type": int(eff.EffectType),
                     "trigger": int(eff.Timing.TriggerType),
                     "durationMs": int(round(eff.Timing.Duration * 1000)),
                     "delayMs": int(round(eff.Timing.TriggerDelayTime * 1000)),
                 })
-            out.append(items)
-    finally:
-        if pres is not None:
+            effects_all.append(items)
+            tr = slide.SlideShowTransition
             try:
-                pres.Close()
+                entry_eff = int(tr.EntryEffect)
             except Exception:
-                pass
-        try:
-            com_utils.safe_quit_powerpoint(app, had_open)
-        except Exception:
-            pass
-    return out
+                entry_eff = None
+            try:
+                tr_dur = float(tr.Duration)
+            except Exception:
+                tr_dur = None
+            shape_names = []
+            try:
+                shs = slide.Shapes
+                for pos in range(1, shs.Count + 1):
+                    shape_names.append(str(shs.Item(pos).Name))
+            except Exception:
+                shape_names = []
+            slides_snap.append({
+                "slide": i,
+                "entryEffect": entry_eff,
+                "duration": tr_dur,
+                "shapes": shape_names,
+                "effects": items,
+            })
+        session.close_presentation(pres)
+    return effects_all, {
+        "deckSha256": _file_sha256(deck_abs),
+        "slides": slides_snap,
+    }
+
+
+def _com_effects(deck):
+    effects_all, _ = _com_snapshot(deck)
+    return effects_all
 
 
 def _is_full_slide_picture(shape, slide_area):
@@ -299,18 +319,24 @@ def _static_ratio_page(slide, prs, entries, allow_intentional=False):
     return ratio, adj_num, len(adj_den), furniture, raw_ratio, len(intentional)
 
 
-def _ppt_y_start(anim):
+def _ppt_y_values(anim):
+    """提取单个 <p:anim>（属性为 ppt_y）中所有 #ppt_y 锚点数值列表。"""
     attr = anim.find(".//" + qn("p:attrName"))
     if attr is None or attr.text != "ppt_y":
-        return None
-    val = anim.find(".//" + qn("p:strVal"))
-    if val is None:
-        return None
-    raw = val.get("val") or ""
-    m = re.match(r"^#ppt_y([+-]\d*\.?\d+)?$", raw)
-    if not m:
-        return None
-    return float(m.group(1)) if m.group(1) else 0.0
+        return []
+    vals = []
+    for val in anim.findall(".//" + qn("p:strVal")):
+        raw = val.get("val") or ""
+        m = re.match(r"^#ppt_y([+-]\d*\.?\d+)?$", raw)
+        if not m:
+            continue
+        vals.append(float(m.group(1)) if m.group(1) else 0.0)
+    return vals
+
+
+def _ppt_y_start(anim):
+    vals = _ppt_y_values(anim)
+    return vals[0] if vals else None
 
 
 def _choreo_v2_checks(pages, spec, add, tolerance_ms=20):
@@ -654,8 +680,9 @@ def _choreo_shared_checks(prs, spec, add, add_status, tolerance_ms=20):
                             for eff in page.get("effects", []))}
     problems = []
     for page_no, slide in enumerate(prs.slides, 1):
-        starts = [v for v in (_ppt_y_start(a) for a in slide._element.iter(qn("p:anim")))
-                  if v is not None]
+        anim_vals = [vals for vals in (_ppt_y_values(a) for a in slide._element.iter(qn("p:anim"))) if vals]
+        starts = [vals[0] for vals in anim_vals if vals[0] > 0]
+        negatives = [v for vals in anim_vals for v in vals if v < 0]
         if page_no not in explicit_rise and any(abs(v - 1.0) < 1e-6 for v in starts):
             problems.append(f"p{page_no}:仍有整页位移")
             continue
@@ -666,9 +693,21 @@ def _choreo_shared_checks(prs, spec, add, add_status, tolerance_ms=20):
             for eff in page.get("effects", []):
                 if eff.get("effect") == "RiseSmall":
                     wants.append(float(eff.get("travel", spec.get("riseTravelDefault", 0.035))))
+        # 1-to-1 消费校验，避免多个 RiseSmall 中仅修补一个却漏检
+        remaining = list(starts)
         for want in wants:
-            if not any(abs(v - want) < 0.001 for v in starts):
+            hit_idx = next((i for i, v in enumerate(remaining) if abs(v - want) < 0.001), None)
+            if hit_idx is None:
                 problems.append(f"p{page_no}:缺 #ppt_y+{want:g}")
+            else:
+                remaining.pop(hit_idx)
+        # 同步校验负回弹锚点：若页面无显式 RiseUp 且全部 RiseSmall travel < 1，不得残留未缩放的大幅回弹
+        if wants and page_no not in explicit_rise and negatives and all(w < 1.0 for w in wants):
+            expected_bounces = [max(0.002, w / 4.0) for w in wants]
+            for neg in negatives:
+                if not any(abs(abs(neg) - exp_b) < 0.003 for exp_b in expected_bounces):
+                    problems.append(f"p{page_no}:回弹锚点未同步缩放（#ppt_y{neg:g}）")
+                    break
     add("rise_small_travel", not problems, "; ".join(problems[:6]) or "clean")
 
 
@@ -778,16 +817,9 @@ def inspect(deck, spec_path=None, use_com=True, tolerance_ms=20, morph_only=Fals
 
     def add_status(name, status, detail="", *, required=True, exempt_reason=None):
         """登记一条检查（四态之一）；status 非法 → ValueError。"""
-        if status not in STATUSES:
-            raise ValueError(f"非法检查状态：{status!r}")
-        entry = {
-            "name": name,
-            "status": status,
-            "ok": status in (PASS, EXEMPT),
-            "detail": str(detail),
-            "required": bool(required),
-            "exemptReason": exempt_reason,
-        }
+        entry = qa_common.make_check(
+            name, status, detail, required=required, exempt_reason=exempt_reason
+        )
         checks.append(entry)
         label = {PASS: "ok  ", FAIL: "FAIL", INCOMPLETE: "INCOMPLETE", EXEMPT: "EXEMPT"}[status]
         print(f"CHECK {label} {name} {detail}")
@@ -844,11 +876,17 @@ def inspect(deck, spec_path=None, use_com=True, tolerance_ms=20, morph_only=Fals
             else:
                 declared = build_inventory.get("warnings")
                 degraded = build_inventory.get("degraded")
+                producer = str(build_inventory.get("producer") or "")
                 if declared is None:
-                    # 旧格式清单没有降级记录：缺证据 = INCOMPLETE，不得当 PASS。
-                    add_status("build_warnings", INCOMPLETE,
-                               "inventory 缺少 warnings 字段（旧格式），"
-                               "无法确认构建是否发生降级")
+                    if producer == "retrofit/inventory":
+                        add_status("build_warnings", EXEMPT,
+                                   "retrofit/inventory 扫描清单无构建阶段降级记录",
+                                   exempt_reason="producer=retrofit/inventory")
+                    else:
+                        # 旧格式清单没有降级记录：缺证据 = INCOMPLETE，不得当 PASS。
+                        add_status("build_warnings", INCOMPLETE,
+                                   "inventory 缺少 warnings 字段（旧格式），"
+                                   "无法确认构建是否发生降级")
                 elif not isinstance(declared, list):
                     add("build_warnings", False, "inventory.warnings 必须是数组")
                 elif declared or degraded is True:
@@ -904,10 +942,8 @@ def inspect(deck, spec_path=None, use_com=True, tolerance_ms=20, morph_only=Fals
     min_per_page = int((spec or {}).get("minDistinctPerPage", 3))
     declared_morph_only = bool(
         spec and str(spec.get("animMode", "")).lower() == "morph-only")
-    if not morph_only and spec:
-        zero_effects = not any((s.get("effects") or []) for s in (spec.get("slides") or []))
-        if declared_morph_only or (zero_effects and (spec.get("morphSlides") or [])):
-            morph_only = True
+    if not morph_only and declared_morph_only:
+        morph_only = True
     if morph_only:
         meta["morphOnly"] = True
         print("[info] morph-only 验收：跳过多样性，其余打开/点击/目标/覆盖率/static_ratio/COM 照查")
@@ -1090,7 +1126,8 @@ def inspect(deck, spec_path=None, use_com=True, tolerance_ms=20, morph_only=Fals
         return checks
 
     try:
-        actual = _com_effects(deck)
+        actual, com_snap = _com_snapshot(deck)
+        meta["comSnapshot"] = com_snap
     except Exception as exc:
         add_status("com_checks", FAIL, f"PowerPoint COM 不可用：{exc}")
         add_unverified("COM 不可用，无法验证")
@@ -1247,6 +1284,8 @@ def main(argv: list[str] | None = None) -> int:
             "intentional_static_count": int(meta.get("intentional_static_count", 0)),
             "static_ratio_page": meta.get("static_ratio_page"),
         }
+        if meta.get("comSnapshot"):
+            report["comSnapshot"] = meta["comSnapshot"]
         try:
             # inspect 报告是单文件产物：原子写 + 读回校验（REPAIR_CONTRACT.md §3.1）。
             safeio.atomic_write_json(args.json, report, backup_suffix=".pre-inspect")

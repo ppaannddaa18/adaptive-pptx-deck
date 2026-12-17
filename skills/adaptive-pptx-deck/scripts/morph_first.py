@@ -95,13 +95,16 @@ def _run_py(script, args, work, step):
 def apply_simple_transitions(deck_path, kind="fade", duration_ms=450):
     """给第 2..N 页写入轻量原生切换（默认 450ms ``<p:fade/>``），用于 ``--pure-anim``。
 
-    同时移除旧的 ``<p:transition>`` 与 ``mc:AlternateContent``（避免残留 Morph 节点）。
-    严格按 CT_Slide 顺序插入到 ``p:timing`` / ``p:extLst`` 之前，保证 PowerPoint 零报错。
+    采用规范的 ``<mc:AlternateContent>``（Choice Requires="p14" 带 ``p14:dur``，
+    Fallback 兼容旧版），同时移除旧的 ``<p:transition>`` 与 ``mc:AlternateContent``
+    （避免残留 Morph 节点）。严格按 CT_Slide 顺序插入到 ``p:timing`` / ``p:extLst`` 之前。
     """
     prs = Presentation(deck_path)
     p14_ns = "http://schemas.microsoft.com/office/powerpoint/2010/main"
     mc_ns = "http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc_ac = f"{{{mc_ns}}}AlternateContent"
+    mc_choice = f"{{{mc_ns}}}Choice"
+    mc_fallback = f"{{{mc_ns}}}Fallback"
     p_trans = qn("p:transition")
     p_timing = qn("p:timing")
     p_ext = qn("p:extLst")
@@ -118,17 +121,25 @@ def apply_simple_transitions(deck_path, kind="fade", duration_ms=450):
                 root.remove(node)
         if idx == 1 or kind == "none":
             continue
-        tr = etree.Element(p_trans, nsmap={"p14": p14_ns})
-        tr.set("spd", spd)
-        tr.set(f"{{{p14_ns}}}dur", str(dur_ms))
+        ac = etree.Element(mc_ac, nsmap={"mc": mc_ns})
+        choice = etree.SubElement(ac, mc_choice, nsmap={"p14": p14_ns})
+        choice.set("Requires", "p14")
+        tr_choice = etree.SubElement(choice, p_trans, nsmap={"p14": p14_ns})
+        tr_choice.set("spd", spd)
+        tr_choice.set(f"{{{p14_ns}}}dur", str(dur_ms))
         if kind == "fade":
-            etree.SubElement(tr, qn("p:fade"))
+            etree.SubElement(tr_choice, qn("p:fade"))
+        fb = etree.SubElement(ac, mc_fallback)
+        tr_fb = etree.SubElement(fb, p_trans)
+        tr_fb.set("spd", spd)
+        if kind == "fade":
+            etree.SubElement(tr_fb, qn("p:fade"))
         insert_at = len(root)
         for pos, child in enumerate(list(root)):
             if child.tag in (p_timing, p_ext):
                 insert_at = pos
                 break
-        root.insert(insert_at, tr)
+        root.insert(insert_at, ac)
         applied += 1
 
     stage = deck_path + ".trans.stage.pptx"
@@ -155,11 +166,28 @@ def _clean_stale_work_inventory(work):
             print(f"[warn] 清理旧中间清单失败（忽略继续）：{stale} ({exc})")
 
 
-def prepare_backgrounds(src, dst):
-    """把铺满页面的纯色底块拉满，并给幻灯片写入同色 <p:bg>。
+def _shape_fill_alpha(shape):
+    """返回纯色填充的 alpha（0..100000，默认 100000 不透明）。"""
+    try:
+        sp_pr = shape._element.spPr
+        if sp_pr is None:
+            return 100000
+        solid_fill = sp_pr.find(qn("a:solidFill"))
+        if solid_fill is None:
+            return 100000
+        alpha = solid_fill.find(".//" + qn("a:alpha"))
+        if alpha is None or alpha.get("val") is None:
+            return 100000
+        return int(alpha.get("val"))
+    except Exception:
+        return 100000
 
-    逻辑与 work/morph_trial/prepare.py 一致；只动底色块和页面背景，
-    不碰文字、图片或其他版式元素。
+
+def prepare_backgrounds(src, dst):
+    """把铺满页面的不透明纯色底块拉满，并给幻灯片写入同色 <p:bg>。
+
+    只动不透明（alpha >= 100000）且无文字的底色块和页面背景，跳过半透明照片压暗蒙版
+    （scrim）与含文字容器，不碰文字、图片或其他版式元素。
     """
     prs = Presentation(src)
     width = prs.slide_width / EMU
@@ -167,12 +195,16 @@ def prepare_backgrounds(src, dst):
     changes = []
     for index, slide in enumerate(prs.slides, 1):
         color = None
-        # 取最上层的近满版纯色块：同尺寸底板叠放时，观众看到的是上层。
+        # 取最上层的近满版不透明纯色底块：同尺寸底板叠放时，观众看到的是上层。
         # 容差 0.15in 覆盖手放偏约 1% 页宽的底板；偏差再大就不像“铺满”，不猜。
         bg_shape = None
         for shape in slide.shapes:
             try:
                 if shape.fill.type != 1:  # MSO_FILL.SOLID
+                    continue
+                if _shape_fill_alpha(shape) < 100000:
+                    continue
+                if shape.has_text_frame and shape.text_frame.text.strip():
                     continue
                 x = shape.left / EMU
                 y = shape.top / EMU
@@ -297,6 +329,117 @@ def _validate_plan(plan, deck):
         raise StepError("morph_plan", 1, "单页 deck 的空计划缺少 noop 标记")
 
 
+def _apply_morph_and_motion_merged(pipeline_deck, plan_path, spec_path, *, no_anim=False):
+    """合并 Morph 写入 + 动效写入到单次 PowerPointSession，减少 COM 冷启动次数。"""
+    import com_utils
+    import morph_apply
+    import motion_apply
+
+    plan = _load_json(plan_path)
+    morph_apply.validate_plan(plan)
+    has_morph = bool(plan.get("slides"))
+
+    spec_data = morph_apply._sync_spec(plan, spec_path) if has_morph else _load_json(spec_path)
+    work_copy = pipeline_deck + ".merged-work.pptx"
+    shutil.copy2(pipeline_deck, work_copy)
+    warnings = []
+    applied = 0
+    rise_targets = []
+    try:
+        if has_morph:
+            renamed, converted = morph_apply._rename_and_convert(work_copy, plan)
+        else:
+            renamed, converted = 0, 0
+
+        delay_overrides = {}
+        for sl in (spec_data.get("slides") or []):
+            pno = int(sl.get("slide", sl.get("index", 0)))
+            for eff in (sl.get("effects") or []):
+                if eff.get("role") == "morph-entry" and eff.get("delayMs") is not None:
+                    nm = eff.get("shape", eff.get("name"))
+                    if nm:
+                        delay_overrides[(pno, str(nm))] = int(eff["delayMs"])
+
+        with com_utils.PowerPointSession() as session:
+            pres = session.open_presentation(work_copy, read_only=False, with_window=False)
+            if has_morph:
+                if no_anim:
+                    _, m_warns = morph_apply._apply_com_on_pres(
+                        pres,
+                        plan,
+                        skip_add_entrances=False,
+                        clear_other_entrances=True,
+                        delay_overrides=delay_overrides,
+                    )
+                else:
+                    # 非 no-anim 模式：全部入场（含已同步的链起点 morph-entry）由 write_effects_on_pres 一次写入
+                    _, m_warns = morph_apply._apply_com_on_pres(
+                        pres,
+                        plan,
+                        skip_add_entrances=True,
+                        clear_other_entrances=False,
+                    )
+                warnings.extend(m_warns)
+
+            if not no_anim:
+                applied, rise_targets = motion_apply.write_effects_on_pres(pres, spec_data, warnings)
+            pres.Save()
+            session.close_presentation(pres)
+
+        if rise_targets:
+            motion_apply._patch_rise_small(work_copy, rise_targets, spec_data, warnings)
+
+        with open(work_copy, "rb") as fh:
+            deck_bytes = fh.read()
+
+        # spec 先提交再提交 deck，保证 mtime(spec) <= mtime(deck)
+        safeio.commit_files(
+            {spec_path: spec_data, pipeline_deck: deck_bytes},
+            backup_suffix=".pre-morph",
+        )
+        print(
+            f"[ok] 合并 COM 写入：改名 {renamed} 个，图片换壳 {converted} 个，"
+            f"Morph 切换 {len(plan.get('slides') or [])} 页，入场效果 {applied} 个"
+        )
+        for msg in warnings:
+            print(f"[warn] {msg}")
+    finally:
+        if os.path.exists(work_copy):
+            try:
+                os.remove(work_copy)
+            except OSError:
+                pass
+
+
+def _check_deliverable_gate(reports, *, allow_incomplete=False):
+    """检查验收报告的 deliverable 字段；非 True 时按门禁要求拦截或告警。"""
+    blocked = []
+    for label, rpath in reports:
+        if not os.path.isfile(rpath):
+            blocked.append(f"{label} 报告缺失（{rpath}）")
+            continue
+        try:
+            with open(rpath, "r", encoding="utf-8") as _fh:
+                rep = json.load(_fh)
+        except Exception as exc:
+            blocked.append(f"{label} 报告无法读取：{exc}")
+            continue
+        if rep.get("deliverable") is False:
+            miss = rep.get("requiredMissing") or []
+            failed = int(rep.get("failed") or 0)
+            blocked.append(
+                f"{label} deliverable=false（failed={failed}, requiredMissing={miss[:6]}）"
+            )
+    if blocked:
+        detail = "；".join(blocked)
+        if allow_incomplete:
+            print(f"[warn] 验收未达可交付标准（已按 --allow-incomplete 放行）：{detail}")
+            return True
+        print(f"[fail] 交付门禁拦截：{detail}（排查修复后重跑，或调试时显式加 --allow-incomplete）")
+        return False
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Morph 优先入口（C-lite）：定轨 → 剩余动画 → Morph → 动画 → 验收")
@@ -319,6 +462,8 @@ def main(argv=None):
                         help="关闭组件级保护：保留组件成员入场，不让 Morph 整组接管")
     parser.add_argument("--anim-first", action="store_true", help="旧顺序：动画先、Morph 后（仅兼容）")
     parser.add_argument("--skip-verify", action="store_true", help="跳过自动验收（只用于排错）")
+    parser.add_argument("--allow-incomplete", action="store_true",
+                        help="调试开关：验收报告 deliverable=false 时仅告警而不返回非零")
     parser.add_argument("--work", help="构建目录（默认 out 同级 build/morph_first）")
     args = parser.parse_args(argv)
 
@@ -341,27 +486,40 @@ def main(argv=None):
         os.path.dirname(out), "build", "morph_first")
     plan_path = os.path.join(work, "morph.json")
     spec_path = os.path.join(work, "anim_spec.json")
+    input_copy = os.path.join(work, "input.pptx")
+    prepared_path = input_copy if args.no_bg else os.path.join(work, "prepared.pptx")
+    shapes_path = inventory if inventory else os.path.join(work, "shapes.json")
+    inspect_json = os.path.join(work, "inspect.json")
+    morph_audit_json = os.path.join(work, "morph_audit.json")
     if inventory:
-        pipeline_deck = os.path.join(work, "input.pptx" if args.no_bg else "prepared.pptx")
+        pipeline_deck = prepared_path
     else:
         pipeline_deck = os.path.join(work, "named.pptx")
     backup_pre_morph = pipeline_deck + ".pre-morph.pptx"
     backup_pre_anim = pipeline_deck + ".pre-anim.pptx"
 
     # F32：路径身份用 safeio.same_path 判定（大小写、8.3 短名、junction 都识别），
-    # 且必须在创建 work、复制 deck、启动任何子进程之前完成（契约 §2.1/§2.2）。
-    input_copy = os.path.join(work, "input.pptx")
+    # 且必须在创建 work、复制 deck、启动任何子进程之前完成。
     pairs = [
         (deck, out),
         (deck, input_copy),
+        (deck, prepared_path),
         (deck, pipeline_deck),
         (deck, plan_path),
         (deck, spec_path),
+        (deck, shapes_path),
+        (deck, inspect_json),
+        (deck, morph_audit_json),
         (deck, backup_pre_morph),
         (deck, backup_pre_anim),
+        (out, input_copy),
+        (out, prepared_path),
         (out, pipeline_deck),
         (out, plan_path),
         (out, spec_path),
+        (out, shapes_path),
+        (out, inspect_json),
+        (out, morph_audit_json),
         (out, backup_pre_morph),
         (out, backup_pre_anim),
     ]
@@ -379,11 +537,10 @@ def main(argv=None):
         os.makedirs(work, exist_ok=True)
         _clean_stale_work_inventory(work)
 
-        input_copy = os.path.join(work, "input.pptx")
         shutil.copy2(deck, input_copy)
         prepared = input_copy
         if not args.no_bg:
-            prepared = os.path.join(work, "prepared.pptx")
+            prepared = prepared_path
             prepare_backgrounds(input_copy, prepared)
 
         if inventory:
@@ -391,7 +548,7 @@ def main(argv=None):
             pipeline_deck = prepared
             print("[ok] 使用显式 --inventory；不做 inventory 重命名")
         else:
-            shapes = os.path.join(work, "shapes.json")
+            shapes = shapes_path
             brief = os.path.join(work, "brief.json")
             named = os.path.join(work, "named.pptx")
             _run_py(INVENTORY, ["--deck", prepared, "--out", shapes,
@@ -411,10 +568,13 @@ def main(argv=None):
                                      duration_ms=args.transition_ms)
             if not args.skip_verify:
                 insp_cmd = ["--deck", pipeline_deck, "--spec", spec_path,
-                            "--json", os.path.join(work, "inspect.json")]
+                            "--json", inspect_json]
                 if inventory:
                     insp_cmd.extend(["--inventory", inventory])
                 _run_py(INSPECT, insp_cmd, work, "inspect")
+                if not _check_deliverable_gate([("inspect", inspect_json)],
+                                               allow_incomplete=args.allow_incomplete):
+                    return 1
             else:
                 print("[warn] 已跳过自动验收（--skip-verify），不能当交付")
             with open(pipeline_deck, "rb") as fh:
@@ -452,15 +612,11 @@ def main(argv=None):
             if args.no_component_protect:
                 spec_args.append("--no-component-protect")
             _run_py(MOTION_SPEC, spec_args, work, "motion_spec")
-            _run_py(MORPH_APPLY, ["--plan", plan_path], work, "morph_apply")
-            if not args.no_anim:
-                _run_py(MOTION_APPLY, ["--deck", pipeline_deck, "--spec", spec_path,
-                                       "--backup", pipeline_deck + ".pre-anim.pptx"],
-                        work, "motion_apply")
+            _apply_morph_and_motion_merged(
+                pipeline_deck, plan_path, spec_path, no_anim=bool(args.no_anim)
+            )
 
         if not args.skip_verify:
-            inspect_json = os.path.join(work, "inspect.json")
-            morph_audit_json = os.path.join(work, "morph_audit.json")
             inspect_args = ["--deck", pipeline_deck, "--spec", spec_path,
                             "--json", inspect_json]
             if inventory:
@@ -472,21 +628,15 @@ def main(argv=None):
                                   "--inspect", inspect_json,
                                   "--json", morph_audit_json],
                     work, "morph_audit")
-            for label, rpath in (("inspect", inspect_json), ("morph_audit", morph_audit_json)):
-                if os.path.isfile(rpath):
-                    try:
-                        with open(rpath, "r", encoding="utf-8") as _fh:
-                            rep = json.load(_fh)
-                        if rep.get("deliverable") is False:
-                            miss = rep.get("requiredMissing") or []
-                            print(f"[warn] {label} 报告 deliverable=false（requiredMissing={miss[:6]}），尚不可交付")
-                    except Exception:
-                        pass
+            if not _check_deliverable_gate(
+                [("inspect", inspect_json), ("morph_audit", morph_audit_json)],
+                allow_incomplete=args.allow_incomplete,
+            ):
+                return 1
         else:
             print("[warn] 已跳过自动验收（--skip-verify），不能当交付")
 
-        # 最终成品走 safeio 成组提交：读回校验 + .pre-morph 备份 + 原子替换，
-        # 不用 shutil.copy2/os.replace 直接覆盖（契约 §3.2）。
+        # 最终成品走 safeio 成组提交：读回校验 + .pre-morph 备份 + 原子替换
         with open(pipeline_deck, "rb") as fh:
             deck_bytes = fh.read()
         safeio.commit_files({out: deck_bytes}, backup_suffix=".pre-morph")

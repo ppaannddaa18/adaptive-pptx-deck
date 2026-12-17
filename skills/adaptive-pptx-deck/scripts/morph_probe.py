@@ -151,20 +151,27 @@ def _grab(hwnd, geometry):
     win, client = geometry
     ox, oy, cw, ch = client
     win_w, win_h = win[2], win[3]
-    hdc = src = mem = bmp = None
+    if win_w <= 0 or win_h <= 0 or cw <= 0 or ch <= 0:
+        raise ProbeError(f"放映窗口尺寸无效：window={win_w}x{win_h} client={cw}x{ch}")
+    hdc = src = mem = bmp = old_bmp = None
     try:
         hdc = win32gui.GetWindowDC(hwnd)
         src = win32ui.CreateDCFromHandle(hdc)
         mem = src.CreateCompatibleDC()
         bmp = win32ui.CreateBitmap()
         bmp.CreateCompatibleBitmap(src, win_w, win_h)
-        mem.SelectObject(bmp)
+        old_bmp = mem.SelectObject(bmp)
         if not ctypes.windll.user32.PrintWindow(hwnd, mem.GetSafeHdc(), 2):
             raise RuntimeError("PrintWindow 失败，抓不到放映窗口")
         bits = bmp.GetBitmapBits(True)
         full = Image.frombuffer("RGB", (win_w, win_h), bits, "raw", "BGRX", 0, 1)
         return full.crop((ox, oy, ox + cw, oy + ch))
     finally:
+        if mem is not None and old_bmp is not None:
+            try:
+                mem.SelectObject(old_bmp)
+            except Exception:
+                pass
         if bmp is not None:
             try:
                 win32gui.DeleteObject(bmp.GetHandle())
@@ -259,7 +266,8 @@ def _check_flip(show, slide):
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="真实放映抓帧，检查 Morph 是否在移动")
     ap.add_argument("--deck", required=True)
-    ap.add_argument("--slide", type=int, required=True, help="要观察的目标页（1 起）")
+    ap.add_argument("--slide", type=int, required=True,
+                    help="观察从第 N 页翻到第 N+1 页的起始页号（1 起；要看进入第 4 页请传 --slide 3）")
     ap.add_argument("--out", required=True)
     ap.add_argument("--frames", type=int, default=10)
     ap.add_argument("--interval", type=float, default=0.08)
@@ -277,9 +285,6 @@ def main(argv: list[str] | None = None) -> int:
 
     out = os.path.abspath(args.out)
     deck = os.path.abspath(args.deck)
-    app = None
-    had_open = False
-    pres = None
     show = None
     status = 0
     try:
@@ -297,68 +302,69 @@ def main(argv: list[str] | None = None) -> int:
         _enable_dpi_awareness()
         os.makedirs(out, exist_ok=True)
 
-        app, had_open = com_utils.acquire_powerpoint()
-        app.Visible = True
-        pres = app.Presentations.Open(deck, WithWindow=True, ReadOnly=True)
-        if args.slide >= pres.Slides.Count:
-            raise ProbeError(
-                f"--slide {args.slide} 是最后一页（共 {pres.Slides.Count} 页），"
-                f"没有下一页可观察；要观察进入末页，请用 "
-                f"--slide {pres.Slides.Count - 1}")
-        settings = pres.SlideShowSettings
-        settings.ShowType = 2
-        # 不要用 StartingSlide：实测它会让窗口放映起不来（SlideShowWindows.Count=0）。
-        show = settings.Run()
-        time.sleep(args.wait)
-        try:
-            current = int(show.View.CurrentShowPosition)
-        except Exception as exc:
-            print(f"[warn] 启动后读取放映位置失败，直接定位到第 {args.slide} 页：{exc!r}")
-            current = None
-        if current != args.slide:
-            show.View.GotoSlide(args.slide)
-            if not _wait_position(show.View, args.slide):
+        with com_utils.PowerPointSession() as session:
+            session.app.Visible = True
+            pres = session.open_presentation(deck, read_only=True, with_window=True)
+            if args.slide >= pres.Slides.Count:
                 raise ProbeError(
-                    f"未能定位到第 {args.slide} 页，当前 "
-                    f"{show.View.CurrentShowPosition}")
-
-        # 本页入场动画可能还在跑；此时点“下一页”只会结束动画，不一定翻页。
-        time.sleep(args.settle)
-        hwnd = _find_show_window()
-        geometry = _geometry(hwnd)
-
-        frames = [("before", _grab(hwnd, geometry))]
-        try:
-            # 立即抓帧，不要先等位置检查——Morph 只有 1 秒，晚了就只剩终态。
-            show.View.Next()
-            for index in range(1, args.frames + 1):
-                frames.append((f"frame-{index:02d}", _grab(hwnd, geometry)))
-                time.sleep(args.interval)
-            time.sleep(0.5)
-            problems = _check_flip(show, args.slide)
-            # 空白判定只看翻页后抓到的帧；before 是上一页的终态，必然有内容，
-            # 把它算进 all() 会让守卫几乎永不触发（F40）。
-            captured = [image for label, image in frames if label != "before"]
-            if not captured or all(_is_blank(image) for image in captured):
-                problems.append(
-                    "抓到的帧全是空白：放映可能已结束、窗口被遮挡或抓错了窗口")
-            if problems:
-                raise ProbeError("；".join(problems))
-            time.sleep(1.2)
-            frames.append(("after", _grab(hwnd, geometry)))
-        except Exception:
-            # 失败路径也保留已抓到的 before + N 帧，方便看现场（F41）。
+                    f"--slide {args.slide} 是最后一页（共 {pres.Slides.Count} 页），"
+                    f"没有下一页可观察；要观察进入末页，请用 "
+                    f"--slide {pres.Slides.Count - 1}")
+            settings = pres.SlideShowSettings
+            settings.ShowType = 2
+            # 不要用 StartingSlide：实测它会让窗口放映起不来（SlideShowWindows.Count=0）。
+            show = settings.Run()
+            time.sleep(args.wait)
             try:
-                _persist(frames, out)
-                print(f"[note] 失败前已保留 {len(frames)} 帧 -> {out}")
-            except Exception as save_error:
-                print(f"[fail] 保存已抓到的帧失败：{save_error}")
-            raise
-        _persist(frames, out)
-        show.View.Exit()
-        show = None
-        print(f"[ok] {len(frames)} 帧 -> {out}")
-        print(f"[next] 看 {os.path.join(out, 'contact.png')}：大块应连续移动，而不是先消失再出现")
+                current = int(show.View.CurrentShowPosition)
+            except Exception as exc:
+                print(f"[warn] 启动后读取放映位置失败，直接定位到第 {args.slide} 页：{exc!r}")
+                current = None
+            if current != args.slide:
+                show.View.GotoSlide(args.slide)
+                if not _wait_position(show.View, args.slide):
+                    raise ProbeError(
+                        f"未能定位到第 {args.slide} 页，当前 "
+                        f"{show.View.CurrentShowPosition}")
+
+            # 本页入场动画可能还在跑；此时点“下一页”只会结束动画，不一定翻页。
+            time.sleep(args.settle)
+            hwnd = _find_show_window()
+            geometry = _geometry(hwnd)
+
+            frames = [("before", _grab(hwnd, geometry))]
+            try:
+                # 立即抓帧，不要先等位置检查——Morph 只有 1 秒，晚了就只剩终态。
+                show.View.Next()
+                for index in range(1, args.frames + 1):
+                    frames.append((f"frame-{index:02d}", _grab(hwnd, geometry)))
+                    time.sleep(args.interval)
+                time.sleep(0.5)
+                problems = _check_flip(show, args.slide)
+                # 空白判定只看翻页后抓到的帧；before 是上一页的终态，必然有内容，
+                # 把它算进 all() 会让守卫几乎永不触发（F40）。
+                captured = [image for label, image in frames if label != "before"]
+                if not captured or all(_is_blank(image) for image in captured):
+                    problems.append(
+                        "抓到的帧全是空白：放映可能已结束、窗口被遮挡或抓错了窗口")
+                if problems:
+                    raise ProbeError("；".join(problems))
+                time.sleep(1.2)
+                frames.append(("after", _grab(hwnd, geometry)))
+            except Exception:
+                # 失败路径也保留已抓到的 before + N 帧，方便看现场（F41）。
+                try:
+                    _persist(frames, out)
+                    print(f"[note] 失败前已保留 {len(frames)} 帧 -> {out}")
+                except Exception as save_error:
+                    print(f"[fail] 保存已抓到的帧失败：{save_error}")
+                raise
+            _persist(frames, out)
+            show.View.Exit()
+            show = None
+            session.close_presentation(pres)
+            print(f"[ok] {len(frames)} 帧 -> {out}")
+            print(f"[next] 看 {os.path.join(out, 'contact.png')}：大块应连续移动，而不是先消失再出现")
     except ProbeError as exc:
         print(f"[fail] {exc}")
         status = 1
@@ -367,26 +373,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[fail] {type(exc).__name__}: {exc}")
         status = 1
     finally:
-        cleanup_errors = []
         if show is not None:
             try:
                 show.View.Exit()
             except Exception as exc:
-                cleanup_errors.append(f"退出放映失败：{exc!r}")
-        if pres is not None:
-            try:
-                pres.Close()
-            except Exception as exc:
-                cleanup_errors.append(f"关闭演示文稿失败：{exc!r}")
-        if app is not None:
-            try:
-                com_utils.safe_quit_powerpoint(app, had_open)
-            except Exception as exc:
-                cleanup_errors.append(f"退出 PowerPoint 失败：{exc!r}")
-        for message in cleanup_errors:
-            print(f"[warn] {message}")
-        if cleanup_errors:
-            status = 1
+                print(f"[warn] 退出放映失败：{exc!r}")
+                status = 1
     return status
 
 
