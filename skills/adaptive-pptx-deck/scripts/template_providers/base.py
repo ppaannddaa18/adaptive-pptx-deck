@@ -27,6 +27,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 import safeio  # noqa: E402
+import net_utils  # noqa: E402
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AdaptiveDeck/2.1"
 ZIP_MAGIC = b"PK\x03\x04"
@@ -188,11 +189,21 @@ def default_template_home() -> str:
     return os.path.abspath(os.path.join(os.path.expanduser("~"), ".adaptive-pptx", "templates"))
 
 
+_WIN_RESERVED_NAMES = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
 def sanitize_id(raw: str, max_len: int = 64) -> str:
-    """把任意字符串规范化成安全的目录/模板 ID。"""
+    """把任意字符串规范化成安全的目录/模板 ID（规避 Windows 保留设备名）。"""
     text = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(raw or "").strip().lower()).strip("-._")
     if not text:
         text = "tpl"
+    stem = text.split(".", 1)[0]
+    if stem in _WIN_RESERVED_NAMES:
+        text = f"tpl_{text}"
     return text[:max_len]
 
 
@@ -248,8 +259,8 @@ def english_search_phrase(query: str) -> str:
             expanded.append(lw)
     for zh, en_list in ZH_EN_EXPANSION.items():
         if zh in raw:
-            first = en_list[0]
-            if first not in seen:
+            first = next((w for w in en_list if isinstance(w, str) and w.isascii() and w.strip()), None)
+            if first and first not in seen:
                 seen.add(first)
                 expanded.append(first)
     if not expanded:
@@ -257,28 +268,22 @@ def english_search_phrase(query: str) -> str:
     return " ".join(expanded[:3])
 
 
-def http_get(url: str, *, timeout: int = 25, tries: int = 3, max_bytes: int | None = None) -> tuple[bytes, str]:
-    """带安全 URL 编码与退避重试的 HTTP GET；返回 (bytes, final_url)。"""
-    target = safe_url(url)
-    last_exc: Exception | None = None
-    for attempt in range(tries):
-        try:
-            req = urllib.request.Request(target, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = resp.read() if max_bytes is None else resp.read(max_bytes)
-                return data, resp.geturl()
-        except urllib.error.HTTPError as exc:
-            last_exc = exc
-            if exc.code in (400, 401, 403, 404, 410):
-                raise
-            if attempt < tries - 1:
-                time.sleep(1.5 * (attempt + 1))
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            if attempt < tries - 1:
-                time.sleep(1.5 * (attempt + 1))
-    assert last_exc is not None
-    raise last_exc
+def http_get(
+    url: str,
+    *,
+    timeout: int = 25,
+    tries: int = 3,
+    max_bytes: int | None = net_utils.DEFAULT_MAX_HTML_BYTES,
+) -> tuple[bytes, str]:
+    """带 SSRF/重定向校验、gzip、字节上限与退避重试的 HTTP GET；返回 (bytes, final_url)。"""
+    data, final_url, _ = net_utils.safe_http_get(
+        url,
+        headers={"User-Agent": UA},
+        timeout=timeout,
+        tries=tries,
+        max_bytes=max_bytes,
+    )
+    return data, final_url
 
 
 _POTX_CT = b"application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"
@@ -286,33 +291,39 @@ _PPTX_CT = b"application/vnd.openxmlformats-officedocument.presentationml.presen
 
 
 def normalize_potx_bytes(blob: bytes) -> bytes:
-    """若输入是 .potx 模板包，将其 [Content_Types].xml 主类型无损转为 .pptx 以便 python-pptx 直接打开。"""
+    """若输入是 .potx 模板包，将其 [Content_Types].xml 主类型无损转为 .pptx（含防 Zip 炸弹校验）。"""
     if not blob.startswith(ZIP_MAGIC):
         return blob
     try:
         with zipfile.ZipFile(io.BytesIO(blob), "r") as zin:
+            net_utils.safe_zip_check_total(zin)
             if "[Content_Types].xml" not in zin.namelist():
                 return blob
-            ct_xml = zin.read("[Content_Types].xml")
+            ct_xml = net_utils.safe_zip_read(zin, "[Content_Types].xml", max_entry_bytes=5 * 1024 * 1024)
             if _POTX_CT not in ct_xml:
                 return blob
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
                 for info in zin.infolist():
-                    data = zin.read(info.filename)
+                    data = net_utils.safe_zip_read(zin, info)
                     if info.filename == "[Content_Types].xml":
                         data = data.replace(_POTX_CT, _PPTX_CT)
-                    zout.writestr(info, data)
+                    fresh = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                    fresh.compress_type = zipfile.ZIP_DEFLATED
+                    zout.writestr(fresh, data)
             return buf.getvalue()
+    except net_utils.ZipSecurityError:
+        raise
     except Exception:
         return blob
 
 
 def extract_pptx_from_zip_bytes(blob: bytes) -> tuple[bytes, str]:
-    """若字节流为包含 .pptx/.potx 的外层 .zip 压缩包，自动解包挑选最佳 16:9 演示文件。"""
+    """若字节流为包含 .pptx/.potx 的外层 .zip 压缩包，自动防炸弹校验并解包挑选最佳 16:9 演示文件。"""
     if not blob.startswith(ZIP_MAGIC):
         raise RuntimeError("输入字节流不是有效的 ZIP/PPTX/POTX 容器")
     with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+        net_utils.safe_zip_check_total(zf)
         names = zf.namelist()
         if "[Content_Types].xml" in names:
             return blob, ""
@@ -340,7 +351,7 @@ def extract_pptx_from_zip_bytes(blob: bytes) -> tuple[bytes, str]:
 
         candidates.sort(key=_rank, reverse=True)
         chosen = candidates[0]
-        inner = zf.read(chosen.filename)
+        inner = net_utils.safe_zip_read(zf, chosen)
         if len(inner) < 1024 or not inner.startswith(ZIP_MAGIC):
             raise RuntimeError(f"ZIP 内文件 {chosen.filename!r} 不是有效的 PPTX/POTX")
         return inner, chosen.filename
@@ -356,8 +367,8 @@ def prepare_pptx_bytes(blob: bytes) -> tuple[bytes, str]:
 
 
 def download_pptx(url: str, dest_path: str, *, timeout: int = 90) -> dict[str, Any]:
-    """下载 .pptx/.potx/.zip，自动解包并归一化 .potx 后原子落盘到 dest_path。"""
-    blob, final_url = http_get(url, timeout=timeout, tries=3)
+    """下载 .pptx/.potx/.zip，自动解包并归一化 .potx 后原子落盘到 dest_path（上限 150 MB）。"""
+    blob, final_url = http_get(url, timeout=timeout, tries=3, max_bytes=net_utils.DEFAULT_MAX_BINARY_BYTES)
     if len(blob) < 1024 or not blob.startswith(ZIP_MAGIC):
         raise RuntimeError(f"下载内容不是有效的 PPTX/POTX/ZIP（长度={len(blob)}，来源={final_url}）")
     pptx_bytes, extracted_from = prepare_pptx_bytes(blob)
@@ -404,8 +415,17 @@ def quick_check_editable_pptx(source: str | bytes, *, min_ratio: float = MIN_EDI
         for sh in _iter_leaf_shapes_light(slide.shapes):
             if sh.has_text_frame:
                 txt = (sh.text_frame.text or "").strip()
-                if txt and not _PAGE_NUM_RE.match(txt):
+                is_text_ph = False
+                if getattr(sh, "is_placeholder", False):
+                    try:
+                        ptype = int(sh.placeholder_format.type)
+                        is_text_ph = ptype in (1, 2, 3, 4, 7)
+                    except Exception:
+                        is_text_ph = False
+                if (txt and not _PAGE_NUM_RE.match(txt)) or is_text_ph:
                     editable_tb += 1
+            elif getattr(sh, "has_table", False):
+                editable_tb += 1
             elif sh.shape_type == MSO_SHAPE_TYPE.PICTURE or sh._element.find(".//" + qn("a:blip")) is not None:
                 try:
                     w = (sh.width or 0) / PT_EMU

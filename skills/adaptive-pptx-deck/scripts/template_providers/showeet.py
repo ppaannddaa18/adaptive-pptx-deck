@@ -93,10 +93,12 @@ class ShoweetProvider(TemplateProvider):
 
         collected: list[TemplateCandidate] = []
         seen: set[int] = set()
+        last_err: Exception | None = None
         for p in phrases:
             try:
                 posts = self._query_api(p, per_page=max(limit * 2, 8))
-            except Exception:
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
                 continue
             for post in posts:
                 pid = int(post.get("id") or 0)
@@ -138,6 +140,8 @@ class ShoweetProvider(TemplateProvider):
                 ))
                 if len(collected) >= limit:
                     return collected[:limit]
+        if not collected and last_err is not None:
+            raise last_err
         return collected[:limit]
 
     def fetch(
@@ -153,7 +157,7 @@ class ShoweetProvider(TemplateProvider):
                 raise RuntimeError(f"Showeet 候选缺少详情页 URL：{candidate.template_id}")
             blob, _ = http_get(candidate.source_url, timeout=20, tries=2)
             page_html = blob.decode("utf-8", errors="replace")
-            dl_url = _pick_showeet_ppt_link(_DL_RE.findall(page_html))
+            dl_url = _pick_showeet_ppt_link([html_lib.unescape(u) for u in _DL_RE.findall(page_html)])
             if not dl_url:
                 raise RuntimeError(f"未在 {candidate.source_url} 找到 PowerPoint 下载链接")
         return download_pptx(dl_url, dest_pptx, timeout=90)

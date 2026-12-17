@@ -190,7 +190,9 @@ const S = {
 const STRUCT_KEYS = [
   'items','steps','rows','headers','cols','heads','blocks','quadrants','lines','kpis','chart','charts',
   'bullets','stages','events','milestones','cards','left','right','columns','points','quote','author',
-  'attribution','number','value','meta','image','photo','bg_image','side_image','chrome','svg_file'
+  'attribution','number','value','meta','image','photo','images','bg_image','side_image','chrome',
+  'svg_file','svg','body','text','contact','inherit_template_bg','col_widths','alignments',
+  'highlight','highlight_col','highlight_row','current','ratio','image_side','unit','label'
 ];
 
 function toast(msg, isErr=false) {
@@ -203,7 +205,13 @@ function toast(msg, isErr=false) {
 }
 
 async function api(url, opts) {
-  const res = await fetch(url, opts);
+  const nextOpts = Object.assign({}, opts || {});
+  if ((nextOpts.method || 'GET').toUpperCase() !== 'GET') {
+    const hdrs = Object.assign({}, nextOpts.headers || {});
+    if (window.__STUDIO_TOKEN__) hdrs['X-Studio-Token'] = window.__STUDIO_TOKEN__;
+    nextOpts.headers = hdrs;
+  }
+  const res = await fetch(url, nextOpts);
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await res.json() : await res.text();
   if (!res.ok) throw new Error((data && data.error) || res.statusText);
@@ -240,7 +248,11 @@ function renderSidebar() {
         ${openAnns ? `<span style="color:#fbbf24">● ${openAnns} 批注</span>` : `<span>${sl.shapes.length} 形状</span>`}
       </div>
     `;
-    div.onclick = () => { S.curPage = sl.page; renderSidebar(); renderCurrentSlide(); renderAnnotations(); };
+    div.onclick = () => {
+      if ((S.formDirty || S.rawDirty) && !confirm('当前页有未保存的修改，切换页面将丢弃这些改动，确定继续吗？')) return;
+      S.formDirty = false; S.rawDirty = false;
+      S.curPage = sl.page; renderSidebar(); renderCurrentSlide(); renderAnnotations();
+    };
     sb.appendChild(div);
   }
 }
@@ -376,9 +388,12 @@ function renderAnnotations() {
   for (const a of all) {
     const card = document.createElement('div');
     card.className = 'ann-card' + (a.resolved ? ' resolved' : '');
+    const safePage = Math.max(1, Number(a.page) || 1);
+    const safeX = Number.isFinite(Number(a.xPct)) ? Number(a.xPct) : 0;
+    const safeY = Number.isFinite(Number(a.yPct)) ? Number(a.yPct) : 0;
     card.innerHTML = `
       <div class="ann-head">
-        <span>p${String(a.page).padStart(2,'0')} · (${a.xPct}%, ${a.yPct}%)</span>
+        <span>p${escapeHtml(String(safePage).padStart(2,'0'))} · (${escapeHtml(safeX)}%, ${escapeHtml(safeY)}%)</span>
         <div>
           <button data-act="jump">定位</button>
           <button data-act="toggle">${a.resolved ? '重开' : '已解决'}</button>
@@ -388,7 +403,7 @@ function renderAnnotations() {
       <div>${escapeHtml(a.text)}</div>
     `;
     card.querySelector('[data-act="jump"]').onclick = () => {
-      S.curPage = a.page; renderSidebar(); renderCurrentSlide();
+      S.curPage = safePage; renderSidebar(); renderCurrentSlide();
     };
     card.querySelector('[data-act="toggle"]').onclick = async () => {
       await api('/api/annotations', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({action:'toggle', id: a.id}) });
@@ -472,6 +487,23 @@ async function doRebuild(full=false) {
   }
 }
 
+function _populateFormFromObj(pageObj) {
+  document.getElementById('fSource').value = pageObj.source || '';
+  document.getElementById('fTplSlide').value = pageObj.templateSlide || '';
+  document.getElementById('fFlip').value = pageObj.flip ? 'true' : 'false';
+  document.getElementById('fKicker').value = pageObj.kicker || '';
+  document.getElementById('fTitle').value = pageObj.title || '';
+  document.getElementById('fSubtitle').value = pageObj.subtitle !== undefined ? pageObj.subtitle : (pageObj.lead || '');
+  document.getElementById('fTakeaway').value = pageObj.takeaway !== undefined ? pageObj.takeaway : (pageObj.callout || '');
+  document.getElementById('fFootnote').value = pageObj.footnote || '';
+  document.getElementById('fNotes').value = pageObj.notes || '';
+  const struct = {};
+  for (const k of STRUCT_KEYS) {
+    if (pageObj[k] !== undefined) struct[k] = pageObj[k];
+  }
+  document.getElementById('fBodyJson').value = Object.keys(struct).length ? JSON.stringify(struct, null, 2) : '';
+}
+
 function switchTab(name) {
   if (name === 'raw' && S.formDirty) {
     try {
@@ -479,6 +511,16 @@ function switchTab(name) {
       document.getElementById('rawPageJson').value = JSON.stringify(synced, null, 2);
       S.formDirty = false;
     } catch (_) {}
+  } else if (name === 'form' && S.rawDirty) {
+    try {
+      const parsed = JSON.parse(document.getElementById('rawPageJson').value);
+      _populateFormFromObj(parsed);
+      S.rawDirty = false;
+      S.formDirty = true;
+    } catch (e) {
+      toast('原始 JSON 语法错误，无法同步回表单：' + e.message, true);
+      return;
+    }
   }
   S.activeTab = name;
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));

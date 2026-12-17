@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import csv
 import hashlib
 import html
@@ -36,7 +37,7 @@ from collections import Counter
 from html.parser import HTMLParser
 from typing import Any
 
-from lxml import etree
+from lxml import etree, html as lxml_html
 from PIL import Image
 
 for _stream in (sys.stdout, sys.stderr):
@@ -47,6 +48,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import net_utils  # noqa: E402
 import safeio  # noqa: E402
 
 UA = "AdaptiveDeck/2.0 (source-ingest; local use)"
@@ -186,7 +188,14 @@ def _validate_image_blob(
             if ext == "jpg":
                 rgb.save(out_buf, format="JPEG", quality=90)
             else:
-                im.save(out_buf, format="PNG")
+                has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+                png_im = im.convert("RGBA") if has_alpha else rgb
+                try:
+                    png_im.save(out_buf, format="PNG")
+                finally:
+                    if png_im is not im and png_im is not rgb:
+                        png_im.close()
+            rgb.close()
             clean_blob = out_buf.getvalue()
             sha = hashlib.sha256(blob).hexdigest()
             return {
@@ -409,16 +418,40 @@ def _docx_heading_level(p_el) -> int | None:
     return None
 
 
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+
+
 def _docx_para_text(p_el) -> str:
+    """递归提取段落文本，跳过 <mc:Fallback> 防止文本框/SmartArt 文字双份重复。"""
     parts: list[str] = []
-    for node in p_el.iter():
+
+    def _walk_p(node):
+        if node.tag == f"{_MC}Fallback":
+            return
         if node.tag == f"{_W}t" and node.text:
             parts.append(node.text)
         elif node.tag == f"{_W}tab":
             parts.append(" ")
         elif node.tag == f"{_W}br":
             parts.append("\n")
+        for ch in node:
+            _walk_p(ch)
+
+    _walk_p(p_el)
     return "".join(parts).strip()
+
+
+def _iter_docx_body_blocks(container):
+    """递归展开 <w:sdt>/<w:sdtContent> 内容控件，顺序产出 <w:p> 与 <w:tbl>。"""
+    for child in container:
+        if child.tag in (f"{_W}p", f"{_W}tbl"):
+            yield child
+        elif child.tag == f"{_W}sdt":
+            sdt_content = child.find(f"{_W}sdtContent")
+            if sdt_content is not None:
+                yield from _iter_docx_body_blocks(sdt_content)
+        elif child.tag == f"{_W}sdtContent":
+            yield from _iter_docx_body_blocks(child)
 
 
 def _ingest_docx(path: str, *, min_px: int) -> dict[str, Any]:
@@ -429,17 +462,18 @@ def _ingest_docx(path: str, *, min_px: int) -> dict[str, Any]:
     filtered_reasons: Counter = Counter()
 
     with zipfile.ZipFile(path, "r") as zf:
+        net_utils.safe_zip_check_total(zf)
         namelist_set = set(zf.namelist())
         if "word/document.xml" not in namelist_set:
             raise ValueError(f"无效的 DOCX 文件（缺少 word/document.xml）：{path}")
         xml_parser = etree.XMLParser(resolve_entities=False, no_network=True)
-        doc_xml = etree.fromstring(zf.read("word/document.xml"), parser=xml_parser)
+        doc_xml = etree.fromstring(net_utils.safe_zip_read(zf, "word/document.xml"), parser=xml_parser)
         rels_map: dict[str, str] = {}
         if "word/_rels/document.xml.rels" in namelist_set:
-            rels_xml = etree.fromstring(zf.read("word/_rels/document.xml.rels"), parser=xml_parser)
+            rels_xml = etree.fromstring(net_utils.safe_zip_read(zf, "word/_rels/document.xml.rels"), parser=xml_parser)
             for rel in rels_xml:
                 rid = rel.get("Id")
-                target = rel.get("Target") or ""
+                target = urllib.parse.unquote(rel.get("Target") or "")
                 if rid and target:
                     rels_map[rid] = target
 
@@ -447,14 +481,21 @@ def _ingest_docx(path: str, *, min_px: int) -> dict[str, Any]:
         if body is None:
             raise ValueError(f"DOCX 缺少 w:body：{path}")
 
-        cur_sec: dict[str, Any] = {"title": os.path.splitext(src_name)[0], "level": 1, "location": "sec.1", "lines": []}
+        cur_sec: dict[str, Any] = {
+            "title": os.path.splitext(src_name)[0],
+            "level": 1,
+            "location": "sec.1",
+            "lines": [],
+            "has_heading": False,
+            "has_images": False,
+        }
         sec_idx = 1
         tbl_idx = 0
         extracted_media: set[str] = set()
 
         def _flush_sec():
             txt = _clean_text("\n\n".join(cur_sec["lines"]))
-            if txt or cur_sec["title"]:
+            if txt or cur_sec["has_heading"] or cur_sec["has_images"] or (not sections and cur_sec["title"]):
                 sections.append({
                     "title": cur_sec["title"],
                     "level": cur_sec["level"],
@@ -462,7 +503,7 @@ def _ingest_docx(path: str, *, min_px: int) -> dict[str, Any]:
                     "text": txt,
                 })
 
-        for child in body:
+        for child in _iter_docx_body_blocks(body):
             if child.tag == f"{_W}p":
                 txt = _docx_para_text(child)
                 lvl = _docx_heading_level(child)
@@ -487,10 +528,11 @@ def _ingest_docx(path: str, *, min_px: int) -> dict[str, Any]:
                         if media_path in extracted_media or media_path not in namelist_set:
                             continue
                         extracted_media.add(media_path)
-                        meta, err = _validate_image_blob(zf.read(media_path), min_px=min_px)
+                        meta, err = _validate_image_blob(net_utils.safe_zip_read(zf, media_path), min_px=min_px)
                         if err:
                             filtered_reasons[err] += 1
                         else:
+                            cur_sec["has_images"] = True
                             raw_images.append({
                                 **meta,
                                 "source": src_name,
@@ -498,10 +540,17 @@ def _ingest_docx(path: str, *, min_px: int) -> dict[str, Any]:
                                 "caption": alt or cur_sec["title"],
                             })
                 if lvl is not None and txt:
-                    if cur_sec["lines"]:
+                    if cur_sec["lines"] or cur_sec["has_heading"] or cur_sec["has_images"]:
                         _flush_sec()
                         sec_idx += 1
-                    cur_sec = {"title": txt, "level": lvl, "location": f"sec.{sec_idx}", "lines": []}
+                    cur_sec = {
+                        "title": txt,
+                        "level": lvl,
+                        "location": f"sec.{sec_idx}",
+                        "lines": [],
+                        "has_heading": True,
+                        "has_images": False,
+                    }
                 elif txt:
                     cur_sec["lines"].append(txt)
 
@@ -774,78 +823,129 @@ class _CleanHTMLParser(HTMLParser):
 
 
 def _assert_safe_public_url(url: str) -> None:
-    """阻断非 HTTP(S) 协议以及指向环回/私网/链路本地/云元数据地址的 SSRF 请求。"""
-    import ipaddress
-    import socket
+    """阻断非 HTTP(S) 协议以及指向环回/私网/链路本地/云元数据/非公网地址的 SSRF 请求。"""
+    net_utils.assert_safe_public_url(url)
 
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme.lower() not in ("http", "https"):
-        raise ValueError(f"仅允许 http/https 远程地址，收到：{parsed.scheme!r}")
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise ValueError(f"远程地址缺少主机名：{url!r}")
-    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
-        raise ValueError(f"禁止抓取本机地址（SSRF 防护）：{host}")
 
-    def _check_ip(ip_str: str) -> None:
-        ip = ipaddress.ip_address(ip_str)
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            raise ValueError(f"禁止抓取内网/环回/保留地址（SSRF 防护）：{host} -> {ip}")
+def _decode_html_bytes(raw_bytes: bytes, header_charset: str | None) -> str:
+    """安全解码 HTML 字节流：优先合法 HTTP charset，其次 <meta charset>，兜底 utf-8。"""
+    candidates: list[str] = []
+    if header_charset:
+        candidates.append(header_charset.strip().strip('"').strip("'"))
+    head_snip = raw_bytes[:4096].decode("ascii", errors="ignore")
+    m_meta = re.search(r'<meta[^>]+charset\s*=\s*["\']?([A-Za-z0-9._-]+)', head_snip, re.I)
+    if m_meta:
+        candidates.append(m_meta.group(1))
+    candidates.extend(["utf-8", "gb18030"])
+    for enc in candidates:
+        try:
+            codecs.lookup(enc)
+            return raw_bytes.decode(enc, errors="replace")
+        except LookupError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
 
+
+def _extract_html_blocks_lxml(html_text: str) -> tuple[str, list[tuple[str, Any]]]:
+    """使用 lxml.html 解析真实畸形网页（抗未闭合标签、嵌套表格与可选 </td>/</tr> 省略）。"""
+    title_str = ""
+    blocks: list[tuple[str, Any]] = []
+    if not html_text or not html_text.strip():
+        return title_str, blocks
     try:
-        _check_ip(host)
-        return
-    except ValueError as exc:
-        if "SSRF" in str(exc):
-            raise
-    try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
-    except socket.gaierror as exc:
-        raise ValueError(f"无法解析主机名 {host}：{exc}") from exc
-    for info in infos:
-        sockaddr = info[4]
-        if sockaddr:
-            _check_ip(sockaddr[0])
+        doc = lxml_html.fromstring(html_text)
+    except Exception:
+        p = _CleanHTMLParser()
+        p.feed(html_text)
+        p._flush_buf()
+        return p.title.strip(), p.blocks
 
+    title_el = doc.find(".//title")
+    if title_el is not None:
+        title_str = " ".join("".join(title_el.itertext()).split()).strip()
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """校验每一次 HTTP 重定向目标，防止经公网 302 跳转至内网/元数据地址。"""
+    skip_tags = {"script", "style", "nav", "footer", "header", "aside", "noscript", "svg", "iframe"}
+    heading_tags = {"h1", "h2", "h3", "h4", "h5", "h6"}
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _assert_safe_public_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+    def _extract_table(tbl_el) -> list[list[str]]:
+        rows: list[list[str]] = []
+        for tr in tbl_el.xpath("./tr | ./thead/tr | ./tbody/tr | ./tfoot/tr"):
+            cells: list[str] = []
+            for cell in tr.xpath("./th | ./td"):
+                txt = " ".join("".join(cell.itertext()).split()).strip()
+                cells.append(txt)
+            if any(cells):
+                rows.append(cells)
+        return rows
+
+    def _walk_html(el) -> None:
+        tag = el.tag.lower() if isinstance(el.tag, str) else ""
+        if tag in skip_tags or not tag:
+            return
+        if tag in heading_tags:
+            txt = " ".join("".join(el.itertext()).split()).strip()
+            if txt:
+                blocks.append(("heading", (int(tag[1]), txt)))
+            return
+        if tag == "table":
+            rows = _extract_table(el)
+            if len(rows) >= 2:
+                blocks.append(("table", rows))
+            return
+        if tag == "img":
+            src = (el.get("src") or "").strip()
+            alt = (el.get("alt") or "").strip()
+            if src:
+                blocks.append(("img", (src, alt)))
+            return
+        if tag in ("p", "li", "blockquote", "pre", "dt", "dd"):
+            for img in el.findall(".//img"):
+                src = (img.get("src") or "").strip()
+                alt = (img.get("alt") or "").strip()
+                if src:
+                    blocks.append(("img", (src, alt)))
+            txt = " ".join("".join(el.itertext()).split()).strip()
+            if txt:
+                if tag == "li" and not txt.startswith("- "):
+                    txt = "- " + txt
+                blocks.append(("para", txt))
+            return
+        for ch in el:
+            _walk_html(ch)
+
+    body = doc.find(".//body")
+    _walk_html(body if body is not None else doc)
+    if not blocks:
+        plain = " ".join("".join((body if body is not None else doc).itertext()).split()).strip()
+        if plain:
+            blocks.append(("para", plain))
+    return title_str, blocks
 
 
 def _ingest_html_or_url(target: str, *, min_px: int, timeout: int = 25) -> dict[str, Any]:
     is_remote = _is_url(target)
     if is_remote:
-        _assert_safe_public_url(target)
-        opener = urllib.request.build_opener(_SafeRedirectHandler())
-        req = urllib.request.Request(target, headers={"User-Agent": UA})
-        with opener.open(req, timeout=timeout) as resp:
-            raw_bytes = resp.read(20 * 1024 * 1024 + 1)
-            if len(raw_bytes) > 20 * 1024 * 1024:
-                raise ValueError("远程网页响应体超过 20MB 安全上限")
-            charset = resp.headers.get_content_charset() or "utf-8"
-        text = raw_bytes.decode(charset, errors="replace")
-        src_name = urllib.parse.urlparse(target).netloc + urllib.parse.urlparse(target).path
+        raw_bytes, final_url, resp_headers = net_utils.safe_http_get(
+            target,
+            headers={"User-Agent": UA},
+            timeout=timeout,
+            tries=2,
+            max_bytes=20 * 1024 * 1024,
+        )
+        ct_hdr = resp_headers.get("content-type") or ""
+        m_cs = re.search(r"charset=([^\s;]+)", ct_hdr, re.I)
+        text = _decode_html_bytes(raw_bytes, m_cs.group(1) if m_cs else None)
+        parsed_u = urllib.parse.urlparse(final_url)
+        src_name = parsed_u.netloc + parsed_u.path
         base_dir = None
     else:
-        with open(target, "r", encoding="utf-8-sig", errors="replace") as fh:
-            text = fh.read()
+        with open(target, "rb") as fh:
+            raw_bytes = fh.read()
+        text = _decode_html_bytes(raw_bytes, None)
         src_name = os.path.basename(target)
         base_dir = os.path.dirname(os.path.abspath(target))
 
-    parser = _CleanHTMLParser()
-    parser.feed(text)
-    parser._flush_buf()
+    doc_title, blocks = _extract_html_blocks_lxml(text)
 
     sections: list[dict[str, Any]] = []
     tables: list[dict[str, Any]] = []
@@ -853,17 +953,19 @@ def _ingest_html_or_url(target: str, *, min_px: int, timeout: int = 25) -> dict[
     filtered_reasons: Counter = Counter()
 
     cur_sec: dict[str, Any] = {
-        "title": parser.title.strip() or src_name,
+        "title": doc_title or src_name,
         "level": 1,
         "location": "sec.1",
         "lines": [],
+        "has_heading": False,
+        "has_images": False,
     }
     sec_idx = 1
     tbl_idx = 0
 
     def _flush():
         t = _clean_text("\n\n".join(cur_sec["lines"]))
-        if t or cur_sec["title"]:
+        if t or cur_sec["has_heading"] or cur_sec["has_images"] or (not sections and cur_sec["title"]):
             sections.append({
                 "title": cur_sec["title"],
                 "level": cur_sec["level"],
@@ -871,13 +973,20 @@ def _ingest_html_or_url(target: str, *, min_px: int, timeout: int = 25) -> dict[
                 "text": t,
             })
 
-    for kind, val in parser.blocks:
+    for kind, val in blocks:
         if kind == "heading":
             lvl, htxt = val
-            if cur_sec["lines"]:
+            if cur_sec["lines"] or cur_sec["has_heading"] or cur_sec["has_images"]:
                 _flush()
                 sec_idx += 1
-            cur_sec = {"title": htxt, "level": lvl, "location": f"sec.{sec_idx}", "lines": []}
+            cur_sec = {
+                "title": htxt,
+                "level": lvl,
+                "location": f"sec.{sec_idx}",
+                "lines": [],
+                "has_heading": True,
+                "has_images": False,
+            }
         elif kind == "para":
             cur_sec["lines"].append(val)
         elif kind == "table":
@@ -903,6 +1012,8 @@ def _ingest_html_or_url(target: str, *, min_px: int, timeout: int = 25) -> dict[
                 if in_base and os.path.isfile(real_img):
                     with open(real_img, "rb") as ifh:
                         meta, err = _validate_image_blob(ifh.read(), min_px=min_px)
+                    if not err:
+                        cur_sec["has_images"] = True
                     if err:
                         filtered_reasons[err] += 1
                     else:
@@ -990,13 +1101,20 @@ def _ingest_markdown_or_text(path: str, *, min_px: int) -> dict[str, Any]:
     raw_images: list[dict[str, Any]] = []
     filtered_reasons: Counter = Counter()
 
-    cur = {"title": os.path.splitext(src_name)[0], "level": 1, "location": "sec.1", "lines": []}
+    cur = {
+        "title": os.path.splitext(src_name)[0],
+        "level": 1,
+        "location": "sec.1",
+        "lines": [],
+        "has_heading": False,
+        "has_images": False,
+    }
     sec_idx = 1
 
     def _flush():
         tables.extend(_parse_md_tables(cur["lines"], src_name, cur["location"]))
         txt = _clean_text("\n".join(cur["lines"]))
-        if txt or cur["title"]:
+        if txt or cur["has_heading"] or cur["has_images"] or (not sections and cur["title"]):
             sections.append({
                 "title": cur["title"],
                 "level": cur["level"],
@@ -1005,14 +1123,27 @@ def _ingest_markdown_or_text(path: str, *, min_px: int) -> dict[str, Any]:
             })
 
     img_re = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+    in_fence = False
     for raw_ln in raw_text.splitlines():
-        m_h = re.match(r"^(#{1,6})\s+(.+?)\s*#*$", raw_ln)
-        if m_h:
-            if cur["lines"]:
-                _flush()
-                sec_idx += 1
-            cur = {"title": m_h.group(2).strip(), "level": len(m_h.group(1)), "location": f"sec.{sec_idx}", "lines": []}
+        if re.match(r"^\s*(?:```|~~~)", raw_ln):
+            in_fence = not in_fence
+            cur["lines"].append(raw_ln)
             continue
+        if not in_fence:
+            m_h = re.match(r"^(#{1,6})\s+(.+?)\s*#*$", raw_ln)
+            if m_h:
+                if cur["lines"] or cur["has_heading"] or cur["has_images"]:
+                    _flush()
+                    sec_idx += 1
+                cur = {
+                    "title": m_h.group(2).strip(),
+                    "level": len(m_h.group(1)),
+                    "location": f"sec.{sec_idx}",
+                    "lines": [],
+                    "has_heading": True,
+                    "has_images": False,
+                }
+                continue
         for alt, target in img_re.findall(raw_ln):
             target = target.strip().strip('"').strip("'")
             if not _is_url(target) and not target.startswith("data:"):
@@ -1029,6 +1160,7 @@ def _ingest_markdown_or_text(path: str, *, min_px: int) -> dict[str, Any]:
                     if err:
                         filtered_reasons[err] += 1
                     else:
+                        cur["has_images"] = True
                         raw_images.append({
                             **meta,
                             "source": src_name,

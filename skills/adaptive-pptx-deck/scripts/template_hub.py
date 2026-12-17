@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import threading
 import io
 import json
 import math
@@ -254,14 +255,60 @@ def _catalog_path(home: str) -> str:
     return os.path.join(home, "catalog.json")
 
 
+_WIN_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def _run_daemon_tasks(task_map: dict[Any, Any], *, timeout: float) -> tuple[dict[Any, Any], dict[Any, Exception], list[Any]]:
+    """以 daemon 线程并发执行任务并施加总超时；超时后不阻塞进程退出（避免 ThreadPoolExecutor atexit 卡死）。"""
+    results: dict[Any, Any] = {}
+    errors: dict[Any, Exception] = {}
+    done_ev = threading.Event()
+    remaining = [len(task_map)]
+    lock = threading.Lock()
+
+    if not task_map:
+        return results, errors, []
+
+    def _runner(key, fn):
+        try:
+            val = fn()
+            with lock:
+                results[key] = val
+        except Exception as exc:  # noqa: BLE001
+            with lock:
+                errors[key] = exc
+        finally:
+            with lock:
+                remaining[0] -= 1
+                if remaining[0] <= 0:
+                    done_ev.set()
+
+    for key, fn in task_map.items():
+        t = threading.Thread(target=_runner, args=(key, fn), daemon=True)
+        t.start()
+
+    done_ev.wait(timeout=max(0.1, float(timeout)))
+    with lock:
+        res_copy = dict(results)
+        err_copy = dict(errors)
+    timed_out = [k for k in task_map if k not in res_copy and k not in err_copy]
+    return res_copy, err_copy, timed_out
+
+
 def _template_dir(home: str, template_id: str) -> str:
     if (
         not isinstance(template_id, str)
         or not template_id.strip()
         or "/" in template_id
         or "\\" in template_id
+        or ":" in template_id
         or ".." in template_id
         or os.path.isabs(template_id)
+        or template_id.strip().rstrip(".").lower() in _WIN_RESERVED_NAMES
     ):
         raise ValueError(f"非法的 template_id：{template_id!r}")
     lib_root = os.path.realpath(_library_dir(home))
@@ -438,26 +485,20 @@ def _render_contact_page(
         prepared_items.append((pos, global_idx, cand, thumb_file))
 
     fetched_covers: dict[int, Image.Image] = {}
+    fetched_ok: set[int] = set()
     if len(prepared_items) > 1:
-        cov_pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(prepared_items)))
-        try:
-            fmap = {cov_pool.submit(_fetch_cover_image, cand, tfile): pos for pos, _, cand, tfile in prepared_items}
-            done, pending = concurrent.futures.wait(fmap.keys(), timeout=25)
-            for fut in done:
-                pos = fmap[fut]
-                try:
-                    fetched_covers[pos] = fut.result()
-                except Exception:
-                    fetched_covers[pos] = Image.new("RGB", (tile_w, tile_h), (236, 240, 246))
-            for fut in pending:
-                pos = fmap[fut]
-                fut.cancel()
+        tasks = {pos: (lambda c=cand, tf=tfile: _fetch_cover_image(c, tf)) for pos, _, cand, tfile in prepared_items}
+        res_map, _, _ = _run_daemon_tasks(tasks, timeout=25)
+        for pos, _, _, _ in prepared_items:
+            if pos in res_map:
+                fetched_covers[pos] = res_map[pos]
+                fetched_ok.add(pos)
+            else:
                 fetched_covers[pos] = Image.new("RGB", (tile_w, tile_h), (236, 240, 246))
-        finally:
-            cov_pool.shutdown(wait=False, cancel_futures=True)
     elif prepared_items:
         pos, _, cand, tfile = prepared_items[0]
         fetched_covers[pos] = _fetch_cover_image(cand, tfile)
+        fetched_ok.add(pos)
 
     cover_files: list[str] = []
     for pos, global_idx, cand, thumb_file in prepared_items:
@@ -475,7 +516,7 @@ def _render_contact_page(
         )
 
         cover_img = fetched_covers.get(pos) or Image.new("RGB", (tile_w, tile_h), (236, 240, 246))
-        cover_files.append(thumb_file)
+        cover_files.append(thumb_file if (pos in fetched_ok and os.path.isfile(thumb_file)) else "")
         fitted = _fit_cover(cover_img, tile_w, tile_h)
         sheet.paste(fitted, (x, y))
 
@@ -586,30 +627,21 @@ def cmd_search(args: argparse.Namespace) -> int:
 
     results_by_name: dict[str, list[TemplateCandidate]] = {}
     warnings: list[str] = []
-    max_workers = max(1, min(8, len(providers)))
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-    try:
-        future_map = {pool.submit(_query_one, prov): prov for prov in providers}
-        done, pending = concurrent.futures.wait(future_map.keys(), timeout=35)
-        for fut in done:
-            prov = future_map[fut]
-            try:
-                items = fut.result()
-                results_by_name[prov.name] = items or []
-            except Exception as exc:  # noqa: BLE001
-                msg = f"{prov.name} 检索失败：{exc}"
-                warnings.append(msg)
-                results_by_name[prov.name] = []
-                print(f"[warn] {msg}", file=sys.stderr)
-        for fut in pending:
-            prov = future_map[fut]
-            fut.cancel()
+    prov_tasks = {prov: (lambda pr=prov: _query_one(pr)) for prov in providers}
+    res_map, err_map, timed_out_provs = _run_daemon_tasks(prov_tasks, timeout=35)
+    for prov in providers:
+        if prov in res_map:
+            results_by_name[prov.name] = res_map[prov] or []
+        elif prov in err_map:
+            msg = f"{prov.name} 检索失败：{err_map[prov]}"
+            warnings.append(msg)
+            results_by_name[prov.name] = []
+            print(f"[warn] {msg}", file=sys.stderr)
+        elif prov in timed_out_provs:
             msg = f"{prov.name} 检索超时（>35s）"
             warnings.append(msg)
             results_by_name[prov.name] = []
             print(f"[warn] {msg}", file=sys.stderr)
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
 
     grouped: list[list[TemplateCandidate]] = []
     for prov in providers:
@@ -770,9 +802,27 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             except OSError:
                 pass
 
-    # 同步保存一张 cover.jpg（若搜索阶段已有缓存封面）
+    # 同步保存一张 cover.jpg（校验封面在搜索目录或全局模板库内且为有效图片，防止任意文件拷贝）
     if cand.cover_path and os.path.isfile(cand.cover_path):
-        shutil.copy2(cand.cover_path, os.path.join(tdir, "cover.jpg"))
+        cov_real = os.path.realpath(cand.cover_path)
+        allowed_roots = [os.path.realpath(home)]
+        if getattr(args, "from_search", None):
+            allowed_roots.append(os.path.realpath(os.path.dirname(os.path.abspath(args.from_search))))
+        in_allowed = False
+        for root_d in allowed_roots:
+            try:
+                if os.path.commonpath([root_d, cov_real]) == root_d:
+                    in_allowed = True
+                    break
+            except ValueError:
+                continue
+        if in_allowed:
+            try:
+                with Image.open(cov_real) as _cov_im:
+                    _cov_im.verify()
+                shutil.copy2(cov_real, os.path.join(tdir, "cover.jpg"))
+            except Exception:
+                pass
 
     meta = {
         "templateId": tid,
@@ -802,11 +852,13 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         try:
             _run_indexer(home, tid, render_engine=args.render_engine, skip_render=args.skip_render)
         except NonEditableTemplateError as exc:
-            if not existed_before and os.path.isdir(tdir):
-                shutil.rmtree(tdir, ignore_errors=True)
-            cat = _load_catalog(home)
-            cat["templates"].pop(tid, None)
-            _save_catalog(home, cat)
+            if not existed_before:
+                if os.path.isdir(tdir):
+                    shutil.rmtree(tdir, ignore_errors=True)
+                cat = _load_catalog(home)
+                if tid in cat["templates"]:
+                    cat["templates"].pop(tid, None)
+                    _save_catalog(home, cat)
             print(f"[fail] {exc}", file=sys.stderr)
             return 1
     print(f"[ok] 模板就绪：templateId={tid}")
@@ -929,11 +981,13 @@ def cmd_import(args: argparse.Namespace) -> int:
         try:
             _run_indexer(home, tid, render_engine=args.render_engine, skip_render=args.skip_render)
         except NonEditableTemplateError as exc:
-            if not existed_before and os.path.isdir(tdir):
-                shutil.rmtree(tdir, ignore_errors=True)
-            cat = _load_catalog(home)
-            cat["templates"].pop(tid, None)
-            _save_catalog(home, cat)
+            if not existed_before:
+                if os.path.isdir(tdir):
+                    shutil.rmtree(tdir, ignore_errors=True)
+                cat = _load_catalog(home)
+                if tid in cat["templates"]:
+                    cat["templates"].pop(tid, None)
+                    _save_catalog(home, cat)
             print(f"[fail] {exc}", file=sys.stderr)
             return 1
     return 0

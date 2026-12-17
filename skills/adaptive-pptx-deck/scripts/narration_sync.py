@@ -18,10 +18,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import concurrent.futures
+import hashlib
+import io
 import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -92,51 +96,112 @@ def _detect_engine(requested: str) -> str:
     return "dry-run"
 
 
-def _synth_sapi(text: str, wav_path: str) -> int | None:
-    if platform.system() != "Windows":
-        return None
-    # 常量脚本通过 -EncodedCommand 执行，路径与文本经环境变量传入，彻底杜绝 PowerShell 注入与引号断裂
-    ps_script = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        "$s.SetOutputToWaveFile($env:NAR_WAV); "
-        "$s.Speak($env:NAR_TEXT); "
-        "$s.Dispose()"
-    )
-    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-    env = dict(os.environ)
-    env["NAR_WAV"] = os.path.abspath(wav_path)
-    env["NAR_TEXT"] = str(text)
+def _mp3_duration_ms(mp3_path: str) -> int | None:
+    """纯 Python 解析 MPEG 帧头估算真实 MP3 时长（兜底 edge-tts 无边界事件时避免提前截断）。"""
     try:
+        with open(mp3_path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    n = len(data)
+    if n < 16:
+        return None
+    pos = 0
+    if data[:3] == b"ID3" and n >= 10:
+        tag_sz = (
+            ((data[6] & 0x7F) << 21)
+            | ((data[7] & 0x7F) << 14)
+            | ((data[8] & 0x7F) << 7)
+            | (data[9] & 0x7F)
+        )
+        pos = 10 + tag_sz
+
+    br_v1_l3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+    br_v2_l3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+    sr_map = {
+        3: [44100, 48000, 32000],
+        2: [22050, 24000, 16000],
+        0: [11025, 12000, 8000],
+    }
+    total_sec = 0.0
+    frames = 0
+    while pos + 4 <= n:
+        b0, b1, b2 = data[pos], data[pos + 1], data[pos + 2]
+        if b0 != 0xFF or (b1 & 0xE0) != 0xE0:
+            pos += 1
+            continue
+        ver = (b1 >> 3) & 0x03
+        layer = (b1 >> 1) & 0x03
+        br_idx = (b2 >> 4) & 0x0F
+        sr_idx = (b2 >> 2) & 0x03
+        pad = (b2 >> 1) & 0x01
+        if ver == 1 or layer != 1 or br_idx in (0, 15) or sr_idx == 3:
+            pos += 1
+            continue
+        bitrate = (br_v1_l3[br_idx] if ver == 3 else br_v2_l3[br_idx]) * 1000
+        sample_rate = sr_map[ver][sr_idx]
+        spf = 1152 if ver == 3 else 576
+        frame_len = int((spf * bitrate) // (8 * sample_rate)) + pad
+        if frame_len < 4 or pos + frame_len > n:
+            break
+        total_sec += spf / float(sample_rate)
+        frames += 1
+        pos += frame_len
+    return int(round(total_sec * 1000)) if frames > 0 else None
+
+
+def _synth_sapi_batch(tasks: list[tuple[int, str, str]]) -> dict[int, int | None]:
+    """单次 PowerShell 会话批量合成所有 SAPI 音频，并自动优选中文语音（避免每页冷启动 CLR）。"""
+    results: dict[int, int | None] = {sno: None for sno, _, _ in tasks}
+    if platform.system() != "Windows" or not tasks:
+        return results
+    manifest_items = [{"slide": sno, "text": str(txt), "wav": os.path.abspath(wp)} for sno, txt, wp in tasks]
+    fd, manifest_path = tempfile.mkstemp(prefix="nar_sapi_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as mf:
+            json.dump(manifest_items, mf, ensure_ascii=False)
+        ps_script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            "$zh = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'zh*' } | Select-Object -First 1; "
+            "if ($zh) { $s.SelectVoice($zh.VoiceInfo.Name) }; "
+            "$items = Get-Content -Raw -Encoding UTF8 $env:NAR_MANIFEST | ConvertFrom-Json; "
+            "foreach ($it in @($items)) { "
+            "  $s.SetOutputToWaveFile($it.wav); "
+            "  $s.Speak([string]$it.text); "
+            "}; "
+            "$s.Dispose()"
+        )
+        encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+        env = dict(os.environ)
+        env["NAR_MANIFEST"] = manifest_path
         res = subprocess.run(
             ["powershell", "-NoProfile", "-EncodedCommand", encoded],
-            check=False, capture_output=True, timeout=60, env=env,
+            check=False, capture_output=True, timeout=max(60, 25 * len(tasks)), env=env,
         )
+        if res.returncode != 0:
+            err_msg = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+            if err_msg:
+                print(f"[warn] SAPI 批量合成异常（rc={res.returncode}）：{err_msg[:180]}", file=sys.stderr)
+        for sno, _, wp in tasks:
+            if os.path.isfile(wp) and os.path.getsize(wp) > 44:
+                try:
+                    with wave.open(wp, "rb") as wf:
+                        frames = wf.getnframes()
+                        rate_hz = wf.getframerate() or 22050
+                        results[sno] = int(round((frames / float(rate_hz)) * 1000))
+                except Exception:
+                    results[sno] = None
     except Exception as exc:
-        print(f"[warn] SAPI 合成异常：{exc}", file=sys.stderr)
-        if os.path.isfile(wav_path):
-            try:
-                os.remove(wav_path)
-            except OSError:
-                pass
-        return None
-    if res.returncode != 0 or not os.path.isfile(wav_path) or os.path.getsize(wav_path) <= 44:
-        if os.path.isfile(wav_path):
-            try:
-                os.remove(wav_path)
-            except OSError:
-                pass
-        err_msg = (res.stderr or b"").decode("utf-8", errors="replace").strip()
-        if err_msg:
-            print(f"[warn] SAPI 合成失败（rc={res.returncode}）：{err_msg[:180]}", file=sys.stderr)
-        return None
-    try:
-        with wave.open(wav_path, "rb") as wf:
-            frames = wf.getnframes()
-            rate = wf.getframerate() or 22050
-            return int(round((frames / float(rate)) * 1000))
-    except Exception:
-        return None
+        print(f"[warn] SAPI 批量合成异常：{exc}", file=sys.stderr)
+    finally:
+        safeio._remove_quietly(manifest_path)
+    return results
+
+
+def _synth_sapi(text: str, wav_path: str) -> int | None:
+    res = _synth_sapi_batch([(1, text, wav_path)])
+    return res.get(1)
 
 
 def _synth_edge_tts(text: str, mp3_path: str, voice: str, rate: str) -> int | None:
@@ -157,18 +222,24 @@ def _synth_edge_tts(text: str, mp3_path: str, voice: str, rate: str) -> int | No
                     last_end_ms = max(last_end_ms, end_ms)
         return last_end_ms
 
+    async def _run_bounded():
+        return await asyncio.wait_for(_run(), timeout=60.0)
+
     try:
-        dur = asyncio.run(_run())
+        try:
+            asyncio.get_running_loop()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                dur = ex.submit(lambda: asyncio.run(_run_bounded())).result(timeout=65.0)
+        except RuntimeError:
+            dur = asyncio.run(_run_bounded())
         if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
             raise RuntimeError("edge-tts 返回空音频文件")
-        os.replace(tmp_path, mp3_path)
-        return dur if dur > 0 else None
+        safeio._replace_with_retry(tmp_path, mp3_path)
+        if dur and dur > 0:
+            return dur
+        return _mp3_duration_ms(mp3_path)
     except Exception:
-        if os.path.isfile(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+        safeio._remove_quietly(tmp_path)
         raise
 
 
@@ -200,36 +271,51 @@ def _synth_gemini_tts(text: str, wav_path: str, voice: str = "Kore") -> int | No
     for part in parts:
         inline = part.get("inlineData") or {}
         b64 = inline.get("data")
-        if b64:
-            pcm = base64.b64decode(b64)
-            tmp_wav = f"{wav_path}.{os.getpid()}.tmp.wav"
-            try:
-                with wave.open(tmp_wav, "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(24000)
-                    wf.writeframes(pcm)
-                os.replace(tmp_wav, wav_path)
-            finally:
-                if os.path.exists(tmp_wav):
-                    try:
-                        os.remove(tmp_wav)
-                    except OSError:
-                        pass
-            return int(round((len(pcm) / float(24000 * 2)) * 1000))
+        if not b64:
+            continue
+        mime = str(inline.get("mimeType") or "audio/L16;rate=24000").lower()
+        raw_audio = base64.b64decode(b64)
+        tmp_wav = f"{wav_path}.{os.getpid()}.tmp.wav"
+        try:
+            if "wav" in mime and raw_audio[:4] == b"RIFF":
+                with open(tmp_wav, "wb") as wf_raw:
+                    wf_raw.write(raw_audio)
+                safeio._replace_with_retry(tmp_wav, wav_path)
+                with wave.open(wav_path, "rb") as wf:
+                    return int(round((wf.getnframes() / float(wf.getframerate() or 24000)) * 1000))
+            m_rate = re.search(r"rate=(\d+)", mime)
+            sample_rate = int(m_rate.group(1)) if m_rate else 24000
+            with wave.open(tmp_wav, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(raw_audio)
+            safeio._replace_with_retry(tmp_wav, wav_path)
+            return int(round((len(raw_audio) / float(sample_rate * 2)) * 1000))
+        finally:
+            safeio._remove_quietly(tmp_wav)
     return None
 
 
 def _extract_scripts(deck_path: str, brief_path: str | None) -> list[tuple[int, str]]:
+    prs = Presentation(deck_path)
+    slide_cnt = len(prs.slides)
     notes_by_slide: dict[int, str] = {}
     if brief_path and os.path.isfile(brief_path):
         with open(brief_path, "r", encoding="utf-8-sig") as fh:
             brief = json.load(fh)
-        for idx, p in enumerate(brief.get("pages") or [], 1):
-            if isinstance(p, dict) and p.get("notes"):
-                notes_by_slide[idx] = str(p["notes"]).strip()
+        brief_pages = brief.get("pages") or []
+        if len(brief_pages) != slide_cnt:
+            print(
+                f"[warn] brief 页数（{len(brief_pages)}）与 deck 页数（{slide_cnt}）不一致，"
+                "已改为仅从幻灯片内置演讲者备注读取讲稿以避免配音错页",
+                file=sys.stderr,
+            )
+        else:
+            for idx, p in enumerate(brief_pages, 1):
+                if isinstance(p, dict) and p.get("notes"):
+                    notes_by_slide[idx] = str(p["notes"]).strip()
 
-    prs = Presentation(deck_path)
     out: list[tuple[int, str]] = []
     for idx, slide in enumerate(prs.slides, 1):
         txt = notes_by_slide.get(idx, "")
@@ -253,10 +339,45 @@ _TINY_PNG = base64.b64decode(
 )
 
 
+def _strip_existing_narration_audio(slide) -> None:
+    """重跑配音前清理已存在的 nar_audio_* 形状及其 <p:audio>/<p:cmd> 节点，防止叠音。"""
+    old_spids: set[str] = set()
+    for sh in list(slide.shapes):
+        if (sh.name or "").startswith("nar_audio_"):
+            el = sh._element
+            for cnv in el.iter(qn("p:cNvPr")):
+                if cnv.get("id"):
+                    old_spids.add(str(cnv.get("id")))
+            parent = el.getparent()
+            if parent is not None:
+                parent.remove(el)
+    if not old_spids:
+        return
+    timing = slide._element.find(qn("p:timing"))
+    if timing is None:
+        return
+    for node_tag in (qn("p:audio"), qn("p:cmd")):
+        for node in list(timing.iter(node_tag)):
+            sp_tgts = [t.get("spid") for t in node.iter(qn("p:spTgt"))]
+            if any(s in old_spids for s in sp_tgts):
+                victim = node
+                if node_tag == qn("p:cmd"):
+                    p1 = node.getparent()
+                    if p1 is not None and p1.tag == qn("p:childTnLst"):
+                        p2 = p1.getparent()
+                        if p2 is not None and p2.tag == qn("p:cTn") and p2.getparent() is not None and p2.getparent().tag == qn("p:par"):
+                            victim = p2.getparent()
+                vp = victim.getparent()
+                if vp is not None:
+                    vp.remove(victim)
+
+
 def _embed_slide_audio_ooxml(slide, audio_path: str, slide_no: int) -> int:
-    """把音频文件嵌入幻灯片包并挂载自动播放 <p:audio> 时间节点，返回新形状 spid。"""
+    """把音频文件嵌入幻灯片包并挂载标准 PowerPoint 自动播放时间树（<p:audio> + mainSeq <p:cmd playFrom>）。"""
     from pptx.opc.package import Part
     from pptx.opc.packuri import PackURI
+
+    _strip_existing_narration_audio(slide)
 
     ext = os.path.splitext(audio_path)[1].lower().lstrip(".") or "wav"
     ctype = "audio/mpeg" if ext == "mp3" else "audio/wav"
@@ -275,8 +396,6 @@ def _embed_slide_audio_ooxml(slide, audio_path: str, slide_no: int) -> int:
     r_audio = slide.part.relate_to(media_part, _REL_AUDIO)
     r_media = slide.part.relate_to(media_part, _REL_MEDIA)
 
-    # 添加 1×1 透明 PNG 并置于画布外（放映时不可见）
-    import io
     from pptx.util import Pt
     pic = slide.shapes.add_picture(io.BytesIO(_TINY_PNG), Pt(-36), Pt(-36), Pt(24), Pt(24))
     pic.name = f"nar_audio_{slide_no:02d}"
@@ -294,7 +413,6 @@ def _embed_slide_audio_ooxml(slide, audio_path: str, slide_no: int) -> int:
         p14_media = etree.SubElement(ext_el, f"{{{_P14_NS}}}media")
         p14_media.set(qn("r:embed"), r_media)
 
-    # 在 <p:timing> 中写入延迟 0ms 自动播放的 <p:audio> 节点
     sld_el = slide._element
     timing = sld_el.find(qn("p:timing"))
     if timing is None:
@@ -333,17 +451,84 @@ def _embed_slide_audio_ooxml(slide, audio_path: str, slide_no: int) -> int:
             max_id = max(max_id, int(ctn.get("id") or 1))
         except ValueError:
             pass
+
+    def _next_id() -> str:
+        nonlocal max_id
+        max_id += 1
+        return str(max_id)
+
+    main_seq_child = None
+    for seq in child_tn.findall(qn("p:seq")):
+        s_ctn = seq.find(qn("p:cTn"))
+        if s_ctn is not None and s_ctn.get("nodeType") == "mainSeq":
+            main_seq_child = s_ctn.find(qn("p:childTnLst"))
+            if main_seq_child is None:
+                main_seq_child = etree.SubElement(s_ctn, qn("p:childTnLst"))
+            break
+    if main_seq_child is None:
+        seq = etree.SubElement(child_tn, qn("p:seq"))
+        seq.set("concurrent", "1")
+        seq.set("nextAc", "seek")
+        s_ctn = etree.SubElement(seq, qn("p:cTn"))
+        s_ctn.set("id", _next_id())
+        s_ctn.set("dur", "indefinite")
+        s_ctn.set("nodeType", "mainSeq")
+        main_seq_child = etree.SubElement(s_ctn, qn("p:childTnLst"))
+
+    click_par = etree.SubElement(main_seq_child, qn("p:par"))
+    c1 = etree.SubElement(click_par, qn("p:cTn"))
+    c1.set("id", _next_id())
+    c1.set("fill", "hold")
+    c1_st = etree.SubElement(c1, qn("p:stCondLst"))
+    etree.SubElement(c1_st, qn("p:cond")).set("delay", "0")
+    c1_ch = etree.SubElement(c1, qn("p:childTnLst"))
+
+    grp_par = etree.SubElement(c1_ch, qn("p:par"))
+    c2 = etree.SubElement(grp_par, qn("p:cTn"))
+    c2.set("id", _next_id())
+    c2.set("fill", "hold")
+    c2_st = etree.SubElement(c2, qn("p:stCondLst"))
+    etree.SubElement(c2_st, qn("p:cond")).set("delay", "0")
+    c2_ch = etree.SubElement(c2, qn("p:childTnLst"))
+
+    eff_par = etree.SubElement(c2_ch, qn("p:par"))
+    c3 = etree.SubElement(eff_par, qn("p:cTn"))
+    c3.set("id", _next_id())
+    c3.set("presetID", "1")
+    c3.set("presetClass", "mediacall")
+    c3.set("presetSubtype", "0")
+    c3.set("fill", "hold")
+    c3.set("nodeType", "withEffect")
+    c3_st = etree.SubElement(c3, qn("p:stCondLst"))
+    etree.SubElement(c3_st, qn("p:cond")).set("delay", "0")
+    c3_ch = etree.SubElement(c3, qn("p:childTnLst"))
+
+    cmd_el = etree.SubElement(c3_ch, qn("p:cmd"))
+    cmd_el.set("type", "call")
+    cmd_el.set("cmd", "playFrom(0.0)")
+    c_bhvr = etree.SubElement(cmd_el, qn("p:cBhvr"))
+    cb_ctn = etree.SubElement(c_bhvr, qn("p:cTn"))
+    cb_ctn.set("id", _next_id())
+    cb_ctn.set("dur", "1")
+    cb_ctn.set("fill", "hold")
+    cb_tgt = etree.SubElement(c_bhvr, qn("p:tgtEl"))
+    etree.SubElement(cb_tgt, qn("p:spTgt")).set("spid", str(spid))
+
     audio_el = etree.SubElement(child_tn, qn("p:audio"))
     c_media = etree.SubElement(audio_el, qn("p:cMediaNode"))
     c_media.set("vol", "80000")
     c_media.set("showWhenStopped", "0")
     m_ctn = etree.SubElement(c_media, qn("p:cTn"))
-    m_ctn.set("id", str(max_id + 1))
+    m_ctn.set("id", _next_id())
     m_ctn.set("fill", "hold")
     m_ctn.set("display", "0")
     st_lst = etree.SubElement(m_ctn, qn("p:stCondLst"))
-    cond = etree.SubElement(st_lst, qn("p:cond"))
-    cond.set("delay", "0")
+    etree.SubElement(st_lst, qn("p:cond")).set("delay", "indefinite")
+    end_lst = etree.SubElement(m_ctn, qn("p:endCondLst"))
+    end_cond = etree.SubElement(end_lst, qn("p:cond"))
+    end_cond.set("evt", "onStopAudio")
+    end_cond.set("delay", "0")
+    etree.SubElement(end_cond, qn("p:tgtEl")).append(etree.Element(qn("p:sldTgt")))
     tgt_el = etree.SubElement(c_media, qn("p:tgtEl"))
     sp_tgt = etree.SubElement(tgt_el, qn("p:spTgt"))
     sp_tgt.set("spid", str(spid))
@@ -430,7 +615,8 @@ def sync_narration(
         raise FileNotFoundError(f"输入 PPTX 不存在：{deck_abs}")
 
     nar_dir = os.path.join(out_abs, "narration")
-    os.makedirs(nar_dir, exist_ok=True)
+    cache_dir = os.path.join(nar_dir, ".cache")
+    os.makedirs(cache_dir, exist_ok=True)
     eff_engine = _detect_engine(engine)
     scripts = _extract_scripts(deck_abs, brief_path)
 
@@ -446,6 +632,74 @@ def sync_narration(
         else ("system-default" if eff_engine in ("sapi", "dry-run") else voice)
     )
 
+    ext_for_engine = "mp3" if eff_engine == "edge-tts" else "wav"
+    synth_results: dict[int, tuple[str | None, int | None]] = {}
+    pending_sapi: list[tuple[int, str, str, str]] = []
+    pending_remote: list[tuple[int, str, str, str]] = []
+
+    for slide_no, text in scripts:
+        sentences = _split_sentences(text)
+        if not sentences or eff_engine == "dry-run":
+            synth_results[slide_no] = (None, None)
+            continue
+        cache_key = hashlib.sha256(
+            f"{eff_engine}|{eff_voice}|{rate}|{text}".encode("utf-8")
+        ).hexdigest()[:20]
+        cached_audio = os.path.join(cache_dir, f"{cache_key}.{ext_for_engine}")
+        cached_meta = os.path.join(cache_dir, f"{cache_key}.json")
+        dst_audio = os.path.join(nar_dir, f"slide-{slide_no:02d}.{ext_for_engine}")
+        if os.path.isfile(cached_audio) and os.path.getsize(cached_audio) > 44:
+            shutil.copyfile(cached_audio, dst_audio)
+            cached_dur = None
+            if os.path.isfile(cached_meta):
+                try:
+                    with open(cached_meta, "r", encoding="utf-8") as mf:
+                        cached_dur = json.load(mf).get("durationMs")
+                except Exception:
+                    cached_dur = None
+            if not cached_dur:
+                cached_dur = _mp3_duration_ms(dst_audio) if ext_for_engine == "mp3" else None
+            synth_results[slide_no] = (dst_audio, cached_dur)
+            continue
+        if eff_engine == "sapi":
+            pending_sapi.append((slide_no, text, dst_audio, cached_audio))
+        elif eff_engine in ("edge-tts", "gemini-tts"):
+            pending_remote.append((slide_no, text, dst_audio, cached_audio))
+        else:
+            synth_results[slide_no] = (None, None)
+
+    if pending_sapi:
+        batch_durs = _synth_sapi_batch([(s, t, dst) for s, t, dst, _ in pending_sapi])
+        for sno, _, dst, c_audio in pending_sapi:
+            dur_val = batch_durs.get(sno)
+            if dur_val and os.path.isfile(dst) and os.path.getsize(dst) > 44:
+                shutil.copyfile(dst, c_audio)
+                safeio.atomic_write_json(os.path.splitext(c_audio)[0] + ".json", {"durationMs": dur_val})
+                synth_results[sno] = (dst, dur_val)
+            else:
+                synth_results[sno] = (None, None)
+
+    if pending_remote:
+        def _run_one_remote(item):
+            sno, txt, dst, c_audio = item
+            try:
+                if eff_engine == "edge-tts":
+                    dur_v = _synth_edge_tts(txt, dst, voice, rate)
+                else:
+                    dur_v = _synth_gemini_tts(txt, dst, voice)
+                if os.path.isfile(dst) and os.path.getsize(dst) > 44:
+                    shutil.copyfile(dst, c_audio)
+                    if dur_v:
+                        safeio.atomic_write_json(os.path.splitext(c_audio)[0] + ".json", {"durationMs": dur_v})
+                    return sno, dst, dur_v
+            except Exception as exc:
+                print(f"[warn] p{sno:02d} {eff_engine} 失败，回退时长估算：{exc}")
+            return sno, None, None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(pending_remote))) as ex:
+            for sno, af, dur_v in ex.map(_run_one_remote, pending_remote):
+                synth_results[sno] = (af, dur_v)
+
     for slide_no, text in scripts:
         sentences = _split_sentences(text)
         if not sentences:
@@ -460,34 +714,10 @@ def sync_narration(
             continue
 
         est_list = [_estimate_duration_ms(s) for s in sentences]
-        audio_file: str | None = None
-        actual_ms: int | None = None
-
-        if eff_engine == "edge-tts":
-            mp3_p = os.path.join(nar_dir, f"slide-{slide_no:02d}.mp3")
-            try:
-                actual_ms = _synth_edge_tts(text, mp3_p, voice, rate)
-                if os.path.isfile(mp3_p) and os.path.getsize(mp3_p) > 0:
-                    audio_file = mp3_p
-            except Exception as exc:
-                print(f"[warn] p{slide_no:02d} edge-tts 失败，回退时长估算：{exc}")
-        elif eff_engine == "gemini-tts":
-            wav_p = os.path.join(nar_dir, f"slide-{slide_no:02d}.wav")
-            try:
-                actual_ms = _synth_gemini_tts(text, wav_p, voice)
-                if actual_ms and os.path.isfile(wav_p) and os.path.getsize(wav_p) > 44:
-                    audio_file = wav_p
-            except Exception as exc:
-                print(f"[warn] p{slide_no:02d} gemini-tts 失败，回退时长估算：{exc}")
-        elif eff_engine == "sapi":
-            wav_p = os.path.join(nar_dir, f"slide-{slide_no:02d}.wav")
-            actual_ms = _synth_sapi(text, wav_p)
-            if actual_ms and os.path.isfile(wav_p) and os.path.getsize(wav_p) > 44:
-                audio_file = wav_p
+        audio_file, actual_ms = synth_results.get(slide_no, (None, None))
 
         total_est = sum(est_list) or 1
         slide_dur_ms = actual_ms if (actual_ms and actual_ms > 0) else total_est
-        dur_by_slide[slide_no] = slide_dur_ms
         if audio_file:
             audio_by_slide[slide_no] = audio_file
 
@@ -511,7 +741,7 @@ def sync_narration(
             local_cursor += dur_i
 
         effective_slide_ms = max(slide_dur_ms, local_cursor)
-        dur_by_slide[slide_no] = effective_slide_ms
+        dur_by_slide[slide_no] = effective_slide_ms + (400 if audio_file else 0)
         srt_p = os.path.join(nar_dir, f"slide-{slide_no:02d}.srt")
         file_payloads[srt_p] = _build_srt(sent_records).encode("utf-8")
         slides_spec.append({

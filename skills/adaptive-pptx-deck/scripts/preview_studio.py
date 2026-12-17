@@ -16,12 +16,15 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -80,10 +83,59 @@ class StudioContext:
         self.brand_theme = brand_theme
         self.render_engine = render_engine
         self._lock = threading.RLock()
+        self._rebuild_lock = threading.Lock()
+        self.auth_token = secrets.token_urlsafe(24)
 
         os.makedirs(self.build_dir, exist_ok=True)
         os.makedirs(self.qa_dir, exist_ok=True)
         os.makedirs(self.cache_dir, exist_ok=True)
+
+    def _validate_asset_paths_in_page(self, page_data: dict[str, Any]) -> None:
+        """限制通过 Studio HTTP API 写入的图片/SVG 路径必须在 brief_dir 或 out_dir 内（防任意本地文件读取）。"""
+        allowed_roots = [os.path.realpath(self.brief_dir), os.path.realpath(self.out_dir)]
+
+        def _check_path(raw: Any, field: str) -> None:
+            if not isinstance(raw, str) or not raw.strip():
+                return
+            p = raw.strip()
+            if p.lower().startswith(("http://", "https://", "file://", "ftp://", "data:")):
+                raise ValueError(f"字段 {field} 不允许外部或特殊协议 URL：{p[:48]}")
+            full = p if os.path.isabs(p) else os.path.normpath(os.path.join(self.brief_dir, p))
+            real_p = os.path.realpath(full)
+            ok = False
+            for r in allowed_roots:
+                try:
+                    if os.path.commonpath([r, real_p]) == r:
+                        ok = True
+                        break
+                except ValueError:
+                    continue
+            if not ok:
+                raise ValueError(f"安全拦截：{field} 路径越界，必须位于项目目录内：{raw!r}")
+
+        def _walk_val(obj: Any, prefix: str) -> None:
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k == "svg_file":
+                        _check_path(v, f"{prefix}.{k}")
+                    elif k in ("image", "photo", "bg_image", "side_image"):
+                        if isinstance(v, str):
+                            _check_path(v, f"{prefix}.{k}")
+                        elif isinstance(v, dict) and "path" in v:
+                            _check_path(v.get("path"), f"{prefix}.{k}.path")
+                    elif k == "images" and isinstance(v, list):
+                        for idx_i, it in enumerate(v):
+                            if isinstance(it, str):
+                                _check_path(it, f"{prefix}.images[{idx_i}]")
+                            elif isinstance(it, dict) and "path" in it:
+                                _check_path(it.get("path"), f"{prefix}.images[{idx_i}].path")
+                    else:
+                        _walk_val(v, f"{prefix}.{k}")
+            elif isinstance(obj, list):
+                for idx_i, it in enumerate(obj):
+                    _walk_val(it, f"{prefix}[{idx_i}]")
+
+        _walk_val(page_data, "page")
 
     def load_brief(self) -> dict[str, Any]:
         with self._lock:
@@ -108,10 +160,29 @@ class StudioContext:
         try:
             with open(self.annotations_path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            if isinstance(data, dict) and isinstance(data.get("annotations"), list):
-                return data["annotations"]
-            if isinstance(data, list):
-                return data
+            raw_list = data.get("annotations") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            clean: list[dict[str, Any]] = []
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    page_n = max(1, int(item.get("page") or 1))
+                    x_pct = float(item.get("xPct") if item.get("xPct") is not None else 50.0)
+                    y_pct = float(item.get("yPct") if item.get("yPct") is not None else 50.0)
+                    if not (math.isfinite(x_pct) and math.isfinite(y_pct)):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                clean.append({
+                    "id": str(item.get("id") or f"ann_{uuid.uuid4().hex[:8]}"),
+                    "page": page_n,
+                    "xPct": round(max(0.0, min(100.0, x_pct)), 2),
+                    "yPct": round(max(0.0, min(100.0, y_pct)), 2),
+                    "text": str(item.get("text") or ""),
+                    "resolved": bool(item.get("resolved", False)),
+                    "createdAt": str(item.get("createdAt") or ""),
+                })
+            return clean
         except Exception:
             pass
         return []
@@ -272,13 +343,14 @@ class StudioContext:
         }
 
     def update_slide(self, page_no: int, page_data: dict[str, Any], charts_patch: dict[str, Any] | None = None) -> None:
+        if not isinstance(page_data, dict):
+            raise ValueError("页面数据必须是 JSON 对象")
+        self._validate_asset_paths_in_page(page_data)
         with self._lock:
             brief = self.load_brief()
             pages = brief.get("pages") or []
             if not (1 <= page_no <= len(pages)):
                 raise ValueError(f"页码越界：{page_no}（总页数 {len(pages)}）")
-            if not isinstance(page_data, dict):
-                raise ValueError("页面数据必须是 JSON 对象")
             pages[page_no - 1] = page_data
             brief["pages"] = pages
             if isinstance(charts_patch, dict):
@@ -288,10 +360,16 @@ class StudioContext:
             self.save_brief(brief)
 
     def rebuild(self, *, page_no: int | None = None, full: bool = False, skip_render: bool = False) -> dict[str, Any]:
-        """执行单页热重建（--pages N）或全稿重建，并同步更新 QA 截图与形状清单。"""
-        with self._lock:
+        """执行单页热重建（--pages N）或全稿重建；使用独立构建锁避免阻塞 /api/state 读取。"""
+        if not self._rebuild_lock.acquire(blocking=False):
+            raise RuntimeError("REBUILD_IN_PROGRESS")
+        try:
             t0 = time.time()
             brief = self.load_brief()
+            total_pages = len(brief.get("pages") or [])
+            if page_no is not None and not full:
+                if not (1 <= int(page_no) <= max(1, total_pages)):
+                    raise ValueError(f"页码越界：{page_no}（总页数 {total_pages}）")
             eff_tid = self.template_id or brief.get("templateId")
             eff_brand = self.brand_theme or brief.get("brandTheme")
             build_kwargs: dict[str, Any] = {
@@ -317,42 +395,42 @@ class StudioContext:
                 )
                 p_inv_path = os.path.join(p_dir, "build", "deck_shapes.json")
                 p_inv = build_deck.load_json(p_inv_path) if os.path.isfile(p_inv_path) else {}
-                main_inv = self.load_inventory()
-                if p_inv and p_inv.get("slides"):
-                    new_sl = dict(p_inv["slides"][0])
-                    new_sl["index"] = page_no
-                    new_sl["briefPage"] = page_no
-                    page_warnings = list(p_inv.get("warnings") or [])
-                    if main_inv and isinstance(main_inv.get("slides"), list):
-                        replaced = False
-                        for i, sl in enumerate(main_inv["slides"]):
-                            if int(sl.get("briefPage") or sl.get("index") or 0) == page_no:
-                                main_inv["slides"][i] = new_sl
-                                replaced = True
-                                break
-                        if not replaced:
-                            main_inv["slides"].append(new_sl)
-                        # 按 briefPage 增量合并 warnings（兼容 str 与 dict 两种格式），严禁擦除其他页降级标记（红线 12）
-                        def _is_target_page_warn(w: Any) -> bool:
-                            if isinstance(w, dict):
-                                return str(w.get("briefPage", "-")) == str(page_no)
-                            return f" briefPage={page_no} " in f" {w} "
+                with self._lock:
+                    main_inv = self.load_inventory()
+                    if p_inv and p_inv.get("slides"):
+                        new_sl = dict(p_inv["slides"][0])
+                        new_sl["index"] = page_no
+                        new_sl["briefPage"] = page_no
+                        page_warnings = list(p_inv.get("warnings") or [])
+                        if main_inv and isinstance(main_inv.get("slides"), list):
+                            replaced = False
+                            for i, sl in enumerate(main_inv["slides"]):
+                                if int(sl.get("briefPage") or sl.get("index") or 0) == page_no:
+                                    main_inv["slides"][i] = new_sl
+                                    replaced = True
+                                    break
+                            if not replaced:
+                                main_inv["slides"].append(new_sl)
+                            def _is_target_page_warn(w: Any) -> bool:
+                                if isinstance(w, dict):
+                                    return str(w.get("briefPage", "-")) == str(page_no)
+                                return f" briefPage={page_no} " in f" {w} "
 
-                        kept_warnings = [
-                            w for w in (main_inv.get("warnings") or [])
-                            if not _is_target_page_warn(w)
-                        ]
-                        merged_warnings = kept_warnings + page_warnings
-                        main_inv["warnings"] = merged_warnings
-                        main_inv["degraded"] = bool(merged_warnings)
-                        safeio.atomic_write_json(self.inventory_path, main_inv)
-                    else:
-                        norm_inv = dict(p_inv)
-                        norm_inv["file"] = self.deck_path
-                        norm_inv["slides"] = [new_sl]
-                        norm_inv["warnings"] = page_warnings
-                        norm_inv["degraded"] = bool(page_warnings)
-                        safeio.atomic_write_json(self.inventory_path, norm_inv)
+                            kept_warnings = [
+                                w for w in (main_inv.get("warnings") or [])
+                                if not _is_target_page_warn(w)
+                            ]
+                            merged_warnings = kept_warnings + page_warnings
+                            main_inv["warnings"] = merged_warnings
+                            main_inv["degraded"] = bool(merged_warnings)
+                            safeio.atomic_write_json(self.inventory_path, main_inv)
+                        else:
+                            norm_inv = dict(p_inv)
+                            norm_inv["file"] = self.deck_path
+                            norm_inv["slides"] = [new_sl]
+                            norm_inv["warnings"] = page_warnings
+                            norm_inv["degraded"] = bool(page_warnings)
+                            safeio.atomic_write_json(self.inventory_path, norm_inv)
 
                 render_warn = None
                 if not skip_render:
@@ -361,16 +439,17 @@ class StudioContext:
                         paths, _ = render_qa.render(p_deck, p_qa, dpi=150, engine=self.render_engine)
                         if paths and os.path.isfile(paths[0]):
                             dst_png = self.slide_png_path(page_no)
-                            tmp_png = f"{dst_png}.{os.getpid()}.tmp.png"
+                            fd, tmp_png = tempfile.mkstemp(
+                                prefix=os.path.basename(dst_png) + ".",
+                                suffix=".tmp.png",
+                                dir=os.path.dirname(dst_png),
+                            )
+                            os.close(fd)
                             try:
                                 shutil.copyfile(paths[0], tmp_png)
-                                os.replace(tmp_png, dst_png)
+                                safeio._replace_with_retry(tmp_png, dst_png)
                             finally:
-                                if os.path.exists(tmp_png):
-                                    try:
-                                        os.remove(tmp_png)
-                                    except OSError:
-                                        pass
+                                safeio._remove_quietly(tmp_png)
                     except Exception as exc:
                         render_warn = f"单页渲染未完成（{self.render_engine}）：{exc}"
 
@@ -400,6 +479,8 @@ class StudioContext:
                 "degraded": bool(inv.get("degraded", False)),
                 "renderWarning": render_warn,
             }
+        finally:
+            self._rebuild_lock.release()
 
 
 def _make_handler(ctx: StudioContext):
@@ -430,35 +511,49 @@ def _make_handler(ctx: StudioContext):
             blob = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self._send_bytes(status, "application/json; charset=utf-8", blob)
 
+        def _drain_body(self) -> None:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                if 0 < length <= 8 * 1024 * 1024:
+                    self.rfile.read(length)
+            except Exception:
+                pass
+
         def _check_origin_and_host(self, *, is_post: bool = False) -> str | None:
-            bound_host = str(getattr(self.server, "server_address", ("127.0.0.1", 0))[0] or "").lower()
-            allowed_hosts = {"127.0.0.1", "localhost", "::1"}
-            if bound_host and bound_host not in ("0.0.0.0", "::"):
-                allowed_hosts.add(bound_host)
-            allow_any_host = bound_host in ("0.0.0.0", "::")
-            srv_port = getattr(self.server, "server_port", None)
-            host_hdr = (self.headers.get("Host") or "").strip()
-            if host_hdr and not allow_any_host:
-                parsed_h = urllib.parse.urlparse(f"http://{host_hdr}")
-                if (parsed_h.hostname or "").lower() not in allowed_hosts:
-                    return f"禁止非本机 Host 访问：{host_hdr}"
-            origin_hdr = (self.headers.get("Origin") or "").strip()
-            if origin_hdr:
-                parsed_o = urllib.parse.urlparse(origin_hdr)
-                o_host = (parsed_o.hostname or "").lower()
-                if not allow_any_host and o_host not in allowed_hosts:
-                    return f"禁止跨源请求：{origin_hdr}"
-                # 显式解析默认端口（http=80, https=443），防止 localhost:80 借 port=None 绕过
-                eff_port = parsed_o.port or (443 if parsed_o.scheme == "https" else 80)
-                if srv_port is not None and eff_port != srv_port:
-                    return f"禁止跨端口来源请求：{origin_hdr}"
-            if is_post:
-                ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                if ct and ct != "application/json":
-                    return f"POST 仅接受 application/json，收到：{ct}"
-                if origin_hdr and ct != "application/json":
-                    return "跨源/浏览器 POST 必须携带 Content-Type: application/json"
-            return None
+            try:
+                bound_host = str(getattr(self.server, "server_address", ("127.0.0.1", 0))[0] or "").lower()
+                allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+                if bound_host and bound_host not in ("0.0.0.0", "::"):
+                    allowed_hosts.add(bound_host)
+                allow_any_host = bound_host in ("0.0.0.0", "::")
+                srv_port = getattr(self.server, "server_port", None)
+                host_hdr = (self.headers.get("Host") or "").strip()
+                if host_hdr and not allow_any_host:
+                    parsed_h = urllib.parse.urlparse(f"http://{host_hdr}")
+                    _ = parsed_h.port  # 触发畸形端口 ValueError 捕获
+                    if (parsed_h.hostname or "").lower() not in allowed_hosts:
+                        return f"禁止非本机 Host 访问：{host_hdr}"
+                origin_hdr = (self.headers.get("Origin") or "").strip()
+                if origin_hdr:
+                    parsed_o = urllib.parse.urlparse(origin_hdr)
+                    o_host = (parsed_o.hostname or "").lower()
+                    if not allow_any_host and o_host not in allowed_hosts:
+                        return f"禁止跨源请求：{origin_hdr}"
+                    # 显式解析默认端口（http=80, https=443），防止 localhost:80 借 port=None 绕过
+                    eff_port = parsed_o.port or (443 if parsed_o.scheme == "https" else 80)
+                    if srv_port is not None and eff_port != srv_port:
+                        return f"禁止跨端口来源请求：{origin_hdr}"
+                if is_post:
+                    ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if ct != "application/json":
+                        return f"POST 必须携带 Content-Type: application/json，收到：{ct or '<empty>'}"
+                    tok = (self.headers.get("X-Studio-Token") or "").strip().encode(
+                        "utf-8", "surrogateescape")
+                    if not tok or not hmac.compare_digest(tok, ctx.auth_token.encode("utf-8")):
+                        return "写接口必须携带有效 X-Studio-Token"
+                return None
+            except ValueError as exc:
+                return f"请求头 Host/Origin 格式非法：{exc}"
 
         def _read_json(self) -> dict[str, Any]:
             raw_len = self.headers.get("Content-Length") or "0"
@@ -484,8 +579,14 @@ def _make_handler(ctx: StudioContext):
             qs = urllib.parse.parse_qs(parsed.query)
             try:
                 if path in ("/", "/index.html"):
-                    with open(ctx.html_path, "rb") as fh:
-                        self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", fh.read())
+                    with open(ctx.html_path, "r", encoding="utf-8") as fh:
+                        html_txt = fh.read()
+                    token_script = f"<script>window.__STUDIO_TOKEN__={json.dumps(ctx.auth_token)};</script>"
+                    if "</head>" in html_txt:
+                        html_txt = html_txt.replace("</head>", token_script + "\n</head>", 1)
+                    else:
+                        html_txt = token_script + html_txt
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_txt.encode("utf-8"))
                     return
                 if path == "/api/health":
                     self._send_json(HTTPStatus.OK, {"ok": True, "pid": os.getpid(), "version": 1})
@@ -532,6 +633,7 @@ def _make_handler(ctx: StudioContext):
         def do_POST(self) -> None:
             err_msg = self._check_origin_and_host(is_post=True)
             if err_msg:
+                self._drain_body()
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": err_msg})
                 return
             parsed = urllib.parse.urlparse(self.path)
@@ -560,11 +662,17 @@ def _make_handler(ctx: StudioContext):
                     pno = body.get("page")
                     full = bool(body.get("full", False))
                     skip_render = bool(body.get("skipRender", False))
-                    res = ctx.rebuild(
-                        page_no=int(pno) if pno is not None else None,
-                        full=full,
-                        skip_render=skip_render,
-                    )
+                    try:
+                        res = ctx.rebuild(
+                            page_no=int(pno) if pno is not None else None,
+                            full=full,
+                            skip_render=skip_render,
+                        )
+                    except RuntimeError as exc:
+                        if str(exc) == "REBUILD_IN_PROGRESS":
+                            self._send_json(HTTPStatus.CONFLICT, {"error": "已有重建任务正在执行，请稍后重试"})
+                            return
+                        raise
                     self._send_json(HTTPStatus.OK, res)
                     return
 
@@ -653,7 +761,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     server = create_server(ctx, host=args.host, port=args.port)
     actual_port = server.server_address[1]
-    url = f"http://{args.host}:{actual_port}/"
+    if args.host == "0.0.0.0":
+        url = f"http://127.0.0.1:{actual_port}/"
+    elif args.host == "::":
+        url = f"http://[::1]:{actual_port}/"
+    elif ":" in args.host and not args.host.startswith("["):
+        url = f"http://[{args.host}]:{actual_port}/"
+    else:
+        url = f"http://{args.host}:{actual_port}/"
     print(f"[ok] Preview Studio 已启动：{url}")
     print(f"     简报：{ctx.brief_path}")
     print(f"     批注：{ctx.annotations_path}")

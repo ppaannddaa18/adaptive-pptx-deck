@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 from typing import Any
@@ -167,9 +168,14 @@ class LocalTemplateProvider(TemplateProvider):
                 print(f"[skip] local-dir 跳过不可编辑模板 {base}：{reason}")
                 continue
             stem = os.path.splitext(base)[0]
+            rel_path = os.path.relpath(path, local_dir).replace("\\", "/")
             rel_dir = os.path.relpath(os.path.dirname(path), local_dir)
             tags = [p for p in rel_dir.replace("\\", "/").split("/") if p and p != "."]
-            tid = f"local_{sanitize_id(stem, 48)}"
+            if rel_dir and rel_dir != ".":
+                short_h = hashlib.sha1(rel_path.encode("utf-8")).hexdigest()[:6]
+                tid = f"local_{sanitize_id(stem, 40)}_{short_h}"
+            else:
+                tid = f"local_{sanitize_id(stem, 48)}"
             out.append(TemplateCandidate(
                 template_id=tid,
                 provider=self.name,

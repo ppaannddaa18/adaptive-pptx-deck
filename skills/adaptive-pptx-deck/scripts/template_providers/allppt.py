@@ -40,7 +40,7 @@ def _strip_html(text: str) -> str:
 
 
 def _pick_direct_download(content_html: str) -> str:
-    links = list(dict.fromkeys(_DL_FILE_RE.findall(content_html or "")))
+    links = list(dict.fromkeys(html_lib.unescape(u) for u in _DL_FILE_RE.findall(content_html or "")))
     if not links:
         return ""
     for ext in (".pptx", ".potx", ".zip"):
@@ -85,10 +85,12 @@ class AllPptProvider(TemplateProvider):
 
         collected: list[TemplateCandidate] = []
         seen: set[int] = set()
+        last_err: Exception | None = None
         for p in phrases:
             try:
                 posts = self._query_api(p, per_page=max(limit * 2, 8))
-            except Exception:
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
                 continue
             for post in posts:
                 pid = int(post.get("id") or 0)
@@ -133,4 +135,6 @@ class AllPptProvider(TemplateProvider):
                 ))
                 if len(collected) >= limit:
                     return collected[:limit]
+        if not collected and last_err is not None:
+            raise last_err
         return collected[:limit]

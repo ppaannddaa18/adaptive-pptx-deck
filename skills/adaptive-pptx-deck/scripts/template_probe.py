@@ -32,6 +32,7 @@ import safeio  # noqa: E402
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 NS = {"a": A, "p": P}
+_SAFE_XML_PARSER = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
 
 #: 字体集合里 CJK 脚本标签的取值顺序（简体中文优先，<a:ea> 之后才用其他脚本）。
 _CJK_SCRIPTS = ("Hans", "Hant", "Jpan", "Hang")
@@ -86,7 +87,8 @@ def _apply_transforms(el, value):
         except (TypeError, ValueError):
             continue
         if tag == "tint":
-            channels = [c + (255.0 - c) * ratio for c in channels]
+            # ECMA-376 DrawingML: tint val=ratio 表示 ratio 原色 + (1 - ratio) 白色
+            channels = [c * ratio + 255.0 * (1.0 - ratio) for c in channels]
         elif tag in ("shade", "lumMod"):
             channels = [c * ratio for c in channels]
         else:  # lumOff
@@ -109,7 +111,7 @@ def _resolve_color(el, scheme=None):
         value = el.get("lastClr") or "000000"
     elif tag == "schemeClr":
         name = el.get("val") or ""
-        value = scheme.get(_SCHEME_ALIASES.get(name, name))
+        value = scheme.get(name) or scheme.get(_SCHEME_ALIASES.get(name, name))
     else:
         return None
     if not value:
@@ -179,7 +181,7 @@ def _read_theme(pptx, prs=None):
             for master in getattr(prs, "slide_masters", ()) or ():
                 for rel in master.part.rels.values():
                     if rel.reltype == RT.THEME:
-                        root = etree.fromstring(rel.target_part.blob)
+                        root = etree.fromstring(rel.target_part.blob, parser=_SAFE_XML_PARSER)
                         break
                 if root is not None:
                     break
@@ -191,7 +193,7 @@ def _read_theme(pptx, prs=None):
             rels_name = "ppt/slideMasters/_rels/slideMaster1.xml.rels"
             if rels_name in zf.namelist():
                 try:
-                    rels_root = etree.fromstring(zf.read(rels_name))
+                    rels_root = etree.fromstring(zf.read(rels_name), parser=_SAFE_XML_PARSER)
                     for rel in rels_root:
                         rtype = rel.get("Type") or ""
                         if rtype.endswith("/theme"):
@@ -207,7 +209,7 @@ def _read_theme(pptx, prs=None):
                 if not names:
                     return colors, fonts
                 target_name = sorted(names)[0]
-            root = etree.fromstring(zf.read(target_name))
+            root = etree.fromstring(zf.read(target_name), parser=_SAFE_XML_PARSER)
     scheme = root.find(".//a:clrScheme", NS)
     if scheme is not None:
         for child in scheme:
@@ -215,6 +217,30 @@ def _read_theme(pptx, prs=None):
             value = _scheme_color(child)
             if value:
                 colors[tag] = value
+    # 读取主母版 <p:clrMap> 以支持深色模板的 bg1/tx1 实际映射
+    clr_map_el = None
+    if prs is not None:
+        for master in getattr(prs, "slide_masters", ()) or ():
+            clr_map_el = master._element.find(f"{{{P}}}clrMap")
+            if clr_map_el is not None:
+                break
+    if clr_map_el is None:
+        try:
+            with zipfile.ZipFile(pptx) as zf:
+                mnames = sorted(
+                    n for n in zf.namelist()
+                    if n.startswith("ppt/slideMasters/slideMaster") and n.endswith(".xml")
+                )
+                if mnames:
+                    mroot = etree.fromstring(zf.read(mnames[0]), parser=_SAFE_XML_PARSER)
+                    clr_map_el = mroot.find(f"{{{P}}}clrMap")
+        except Exception:
+            clr_map_el = None
+    if clr_map_el is not None:
+        for alias in ("bg1", "tx1", "bg2", "tx2"):
+            mapped_slot = clr_map_el.get(alias)
+            if mapped_slot and mapped_slot in colors:
+                colors[alias] = colors[mapped_slot]
     font_scheme = root.find(".//a:fontScheme", NS)
     if font_scheme is not None:
         minor = font_scheme.find("a:minorFont", NS)
@@ -234,7 +260,7 @@ def _master_bg(pptx, scheme=None):
         names = sorted(n for n in zf.namelist()
                        if n.startswith("ppt/slideMasters/slideMaster") and n.endswith(".xml"))
         for name in names:
-            root = etree.fromstring(zf.read(name))
+            root = etree.fromstring(zf.read(name), parser=_SAFE_XML_PARSER)
             bg = root.find(".//p:bg", NS)
             if bg is None:
                 continue
@@ -576,13 +602,70 @@ def _is_cjk_family(name):
     return any(k.lower() in low for k in _KNOWN_CJK_FAMILIES)
 
 
+_OS_FONT_FILES_CACHE: set[str] | None = None
+
+
+def _os_font_files() -> set[str]:
+    global _OS_FONT_FILES_CACHE
+    if _OS_FONT_FILES_CACHE is not None:
+        return _OS_FONT_FILES_CACHE
+    found: set[str] = set()
+    dirs = [
+        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"),
+        os.path.join(os.path.expanduser("~"), "AppData", "Local", "Microsoft", "Windows", "Fonts"),
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        os.path.expanduser("~/.local/share/fonts"),
+        "/Library/Fonts",
+        "/System/Library/Fonts",
+    ]
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for root_d, _, fnames in os.walk(d):
+                for fn in fnames:
+                    if fn.lower().endswith((".ttf", ".otf", ".ttc")):
+                        found.add(fn.lower())
+        except OSError:
+            continue
+    _OS_FONT_FILES_CACHE = found
+    return found
+
+
+_FAST_CJK_MAP = (
+    ("Noto Sans SC", ("notosanssc", "notosanscjk")),
+    ("Microsoft YaHei", ("msyh.ttc", "msyh.ttf")),
+    ("SimHei", ("simhei.ttf",)),
+    ("DengXian", ("deng.ttf",)),
+    ("SimSun", ("simsun.ttc", "simsun.ttf")),
+    ("WenQuanYi Zen Hei", ("wqy-zenhei",)),
+    ("WenQuanYi Micro Hei", ("wqy-microhei",)),
+)
+
+
+def _fast_has_cjk_font(family: str) -> bool:
+    files = _os_font_files()
+    if not files:
+        return False
+    for fam, needles in _FAST_CJK_MAP:
+        if fam.lower() == family.lower():
+            return any(any(n in fn for n in needles) for fn in files)
+    return False
+
+
 def _pick_installed_cjk(preferred=None):
-    """校验并返回本机可用且真正支持中文的字体，避免西文字体或未装字体导致图表变方框。"""
+    """校验并返回本机可用且真正支持中文的字体，优先扫描系统字体目录避免冷导入 matplotlib。"""
     cand = (preferred or "").strip()
     if cand:
         mapped = _CJK_FONT_ALIASES.get(cand.lower()) or _CJK_FONT_ALIASES.get(cand) or cand
-        if _is_cjk_family(mapped) and _matplotlib_has_font(mapped):
-            return mapped
+        if _is_cjk_family(mapped):
+            if _fast_has_cjk_font(mapped) or _matplotlib_has_font(mapped):
+                return mapped
+
+    for fallback, _ in _FAST_CJK_MAP:
+        if _fast_has_cjk_font(fallback):
+            return fallback
 
     for fallback in (
         "Noto Sans SC",

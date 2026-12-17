@@ -81,6 +81,12 @@ _SKIP_REL_TYPES = (
     "/notesSlide",
     "/comments",
     "/slideMaster",
+    "/slide",
+)
+_UNCLONABLE_MUTABLE_REL_TYPES = (
+    "/chart",
+    "/diagramData",
+    "/diagramDrawing",
 )
 
 
@@ -95,6 +101,7 @@ def resolve_template_dir(template_id: str, template_home: str | None = None) -> 
         or not template_id.strip()
         or "/" in template_id
         or "\\" in template_id
+        or ":" in template_id
         or ".." in template_id
         or os.path.isabs(template_id)
     ):
@@ -457,6 +464,8 @@ def _replace_image_in_shape(
     warning_log,
     page_no: int,
     brief_page: int,
+    *,
+    canvas_box: tuple[float, float, float, float] | None = None,
 ) -> bool:
     """保留模板图片形状的异形裁剪遮罩与坐标，原地替换底层图片 blob。"""
     src = img_spec.get("path")
@@ -464,8 +473,16 @@ def _replace_image_in_shape(
         return False
     if not os.path.isabs(src):
         src = os.path.join(brief_dir, src)
-    w_pt = max(24.0, (shape.width or 0) / PT_EMU)
-    h_pt = max(24.0, (shape.height or 0) / PT_EMU)
+    if canvas_box is not None:
+        bx, by, bw, bh = canvas_box
+        w_pt = max(24.0, float(bw))
+        h_pt = max(24.0, float(bh))
+        abs_box = (float(bx), float(by), w_pt, h_pt)
+    else:
+        raw_box = template_index._shape_box_pt(shape)
+        w_pt = max(24.0, float(raw_box[2] or 0.0))
+        h_pt = max(24.0, float(raw_box[3] or 0.0))
+        abs_box = (float(raw_box[0] or 0.0), float(raw_box[1] or 0.0), w_pt, h_pt)
 
     def _on_warn(code, reason, material, action):
         warning_log.add(code, page=page_no, brief_page=brief_page,
@@ -479,7 +496,7 @@ def _replace_image_in_shape(
     )
     if not prepared or not os.path.isfile(prepared):
         # 明确替换成规范占位形状，触发 inspect_deck 的 no_placeholder_shapes 拦截，避免残留旧人物照
-        box = template_index._shape_box_pt(shape)
+        box = abs_box
         _remove_shape(shape)
         used_names = {sh.name for sh in slide.shapes if sh.name}
         ph_name = "c_fig_ph"
@@ -500,10 +517,16 @@ def _replace_image_in_shape(
     el = shape._element
     blip = el.find(".//" + qn("a:blip"))
     if blip is None:
-        # 空图片占位符（如 ThePopp / 企业 .potx 的 PICTURE placeholder）：原位插入裁切图并移除空框
+        # 空图片占位符（如 ThePopp / 企业 .potx 的 PICTURE placeholder）：使用绝对画布坐标原位插入并移除空框
         parent = el.getparent()
         z_idx = list(parent).index(el) if parent is not None else None
-        pic = slide.shapes.add_picture(prepared, shape.left, shape.top, shape.width, shape.height)
+        pic = slide.shapes.add_picture(
+            prepared,
+            deckkit.pt(abs_box[0]),
+            deckkit.pt(abs_box[1]),
+            deckkit.pt(abs_box[2]),
+            deckkit.pt(abs_box[3]),
+        )
         pic.name = shape.name or "c_fig"
         if parent is not None and z_idx is not None:
             pic_el = pic._element
@@ -515,7 +538,9 @@ def _replace_image_in_shape(
 
     _, new_rid = slide.part.get_or_add_image_part(prepared)
     blip.set(qn("r:embed"), new_rid)
-    for bf in list(el.iter(qn("p:blipFill"))) + list(el.iter(qn("a:blipFill"))):
+    blip.attrib.pop(qn("r:link"), None)
+    bf = blip.getparent()
+    if bf is not None and bf.tag in (qn("p:blipFill"), qn("a:blipFill")):
         sr = bf.find(qn("a:srcRect"))
         if sr is not None:
             for attr in ("l", "t", "r", "b"):
@@ -577,6 +602,9 @@ def _copy_bg_element_with_rels(src_part, src_bg_el, dst_slide) -> bytes | None:
                     continue
             if old_rid in rid_map:
                 node.set(attr, rid_map[old_rid])
+            else:
+                # 跨包未复制成功的关系必须摘除，避免遗留悬空/串号的旧 rId
+                node.attrib.pop(attr, None)
     dst_csld.insert(0, bg_copy)
     return img_blob
 
@@ -670,8 +698,10 @@ def _clone_slide_ooxml(prs: Presentation, src_slide):
         dst_tree.append(copy.deepcopy(child))
 
     rid_map: dict[str, str] = {}
+    skipped_rids: set[str] = set()
     for rel_id, rel in src_slide.part.rels.items():
         if any(rel.reltype.endswith(skip) for skip in _SKIP_REL_TYPES):
+            skipped_rids.add(rel_id)
             continue
         try:
             if rel.is_external:
@@ -679,25 +709,55 @@ def _clone_slide_ooxml(prs: Presentation, src_slide):
             else:
                 rid_map[rel_id] = new_slide.part.relate_to(rel.target_part, rel.reltype)
         except Exception:
+            skipped_rids.add(rel_id)
             continue
 
     rel_attrs = (qn("r:embed"), qn("r:link"), qn("r:id"), qn("r:dm"), qn("r:lo"), qn("r:qs"), qn("r:cs"))
+    hlink_tags = {qn("a:hlinkClick"), qn("a:hlinkMouseOver")}
+    to_remove: list[Any] = []
     for node in new_slide._element.iter():
         for attr in rel_attrs:
             old_val = node.get(attr)
-            if old_val and old_val in rid_map:
+            if not old_val:
+                continue
+            if old_val in rid_map:
                 node.set(attr, rid_map[old_val])
+            elif old_val in skipped_rids or old_val in src_slide.part.rels:
+                if node.tag in hlink_tags:
+                    to_remove.append(node)
+                else:
+                    node.attrib.pop(attr, None)
+    for bad_node in to_remove:
+        parent_n = bad_node.getparent()
+        if parent_n is not None:
+            parent_n.remove(bad_node)
 
-    # 保持 spTree 根组 <p:nvGrpSpPr>/<p:cNvPr id="1"/> 规范，其余形状从 2 起连续编号
+    # 保持 spTree 根组 <p:nvGrpSpPr>/<p:cNvPr id="1"/> 规范，其余形状从 2 起连续编号，
+    # 同时同步重映射连接线 <a:stCxn id> / <a:endCxn id> 防止流程图/时间线断连。
     root_cnv = dst_tree.find(qn("p:nvGrpSpPr") + "/" + qn("p:cNvPr"))
     if root_cnv is not None:
         root_cnv.set("id", "1")
+    id_map: dict[str, str] = {}
     next_id = 2
     for cnv in dst_tree.iter(qn("p:cNvPr")):
         if cnv is root_cnv:
             continue
-        cnv.set("id", str(next_id))
+        old_id = cnv.get("id")
+        new_id = str(next_id)
+        if old_id:
+            id_map[old_id] = new_id
+        cnv.set("id", new_id)
         next_id += 1
+    if id_map:
+        for cxn_tag in (qn("a:stCxn"), qn("a:endCxn")):
+            for cxn in dst_tree.iter(cxn_tag):
+                old_ref = cxn.get("id")
+                if old_ref and old_ref in id_map:
+                    cxn.set("id", id_map[old_ref])
+                elif old_ref:
+                    parent_c = cxn.getparent()
+                    if parent_c is not None:
+                        parent_c.remove(cxn)
 
     _strip_slide_timing_and_transition(new_slide._element)
     return new_slide
@@ -902,7 +962,7 @@ def _bind_cloned_slide(
             if idx_n == 0 and num_txt:
                 _fill_text_shape(sh, num_txt, theme, is_title=True, min_pt=18.0)
             elif page.get("archetype") in ("section", "agenda", "steps", "process", "timeline", "bullets"):
-                item_cnt = len(paired_data) if paired_data else len(body_lines)
+                item_cnt = len(paired_data) if is_paired else (len(flat_texts) or len(struct_items))
                 if item_cnt > 0 and idx_n >= item_cnt and page.get("archetype") != "section":
                     _remove_shape(sh)
                 else:
@@ -964,9 +1024,16 @@ def _bind_cloned_slide(
             if sh is None:
                 continue
             if idx_img < len(img_specs):
+                cbox = (
+                    float(pslot.get("xPt") or 0.0),
+                    float(pslot.get("yPt") or 0.0),
+                    float(pslot.get("wPt") or 0.0),
+                    float(pslot.get("hPt") or 0.0),
+                ) if (pslot.get("wPt") and pslot.get("hPt")) else None
                 _replace_image_in_shape(
                     slide, sh, img_specs[idx_img], brief_dir, build_dir,
                     theme, warning_log, page_no, brief_page,
+                    canvas_box=cbox,
                 )
             else:
                 _remove_shape(sh)
@@ -1099,6 +1166,8 @@ def _apply_brand_to_presentation_theme(prs: Presentation, brand_theme: dict[str,
         "accent4": str(c.get("warn", "D97706")).lstrip("#").upper(),
         "accent5": str(c.get("muted", "64748B")).lstrip("#").upper(),
         "accent6": str(c.get("hair") or c.get("line") or "CBD5E1").lstrip("#").upper(),
+        "hlink": str(c.get("accent", "2563EB")).lstrip("#").upper(),
+        "folHlink": str(c.get("muted", "64748B")).lstrip("#").upper(),
     }
     head_latin = str(f.get("head_latin") or f.get("latin") or "Segoe UI")
     body_latin = str(f.get("latin") or "Segoe UI")
@@ -1108,6 +1177,14 @@ def _apply_brand_to_presentation_theme(prs: Presentation, brand_theme: dict[str,
     updated = 0
     seen_parts = set()
     for master in prs.slide_masters:
+        # 规范化母版 <p:clrMap> 为标准 bg1=lt1 / tx1=dk1 / bg2=lt2 / tx2=dk2，
+        # 防止深色母版（原 bg1=dk1, tx1=lt1）套品牌主题后背景与文字反相。
+        clr_map = master._element.find(qn("p:clrMap"))
+        if clr_map is not None:
+            clr_map.set("bg1", "lt1")
+            clr_map.set("tx1", "dk1")
+            clr_map.set("bg2", "lt2")
+            clr_map.set("tx2", "dk2")
         for rel in master.part.rels.values():
             if not (rel.reltype or "").endswith("/theme"):
                 continue
@@ -1494,6 +1571,33 @@ def build_hybrid(
                 com_cursor += 1
             else:
                 src_slide = prs.slides[int(smeta["slide"]) - 1]
+                # 含内嵌图表/SmartArt 的源页在 OOXML 浅克隆时会多页共享可变 OPC part，改走引擎绘制
+                has_mutable_part = any(
+                    any((rel.reltype or "").endswith(bad_rt) for bad_rt in _UNCLONABLE_MUTABLE_REL_TYPES)
+                    for rel in src_slide.part.rels.values()
+                )
+                if has_mutable_part:
+                    slide, ctx_meta = _draw_engine_slide(page, kind, out_page, brief_page_no)
+                    mode = "engine"
+                    fallbacks.append({
+                        "page": out_page,
+                        "briefPage": brief_page_no,
+                        "archetype": kind,
+                        "code": "MUTABLE_PART_FALLBACK",
+                        "reason": "模板原页含内嵌图表/SmartArt 不可安全多页共享",
+                        "action": "engine",
+                    })
+                    rendered_records.append({
+                        "outPage": out_page,
+                        "briefPage": brief_page_no,
+                        "kind": kind,
+                        "mode": mode,
+                        "templateSlide": None,
+                        "slide": slide,
+                        "unitOverrides": dict(ctx_meta.shape_unit_overrides) if ctx_meta else {},
+                        "chartModes": dict(ctx_meta.chart_modes) if ctx_meta else {},
+                    })
+                    continue
                 slide = _clone_slide_ooxml(prs, src_slide)
 
             overflow, detail = _bind_cloned_slide(
@@ -1520,7 +1624,7 @@ def build_hybrid(
                     fn_txt = str(page["footnote"]).strip()
                     has_fn = any(
                         sh.has_text_frame and fn_txt[:12] in sh.text_frame.text
-                        for sh in slide.shapes
+                        for _, sh, _ in template_index.iter_shapes_recursive(slide.shapes)
                     )
                     if fn_txt and not has_fn:
                         bg_hex = str((theme.get("colors") or {}).get("bg", "FFFFFF")).lstrip("#")

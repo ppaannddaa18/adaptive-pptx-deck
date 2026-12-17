@@ -16,6 +16,7 @@ import tempfile
 import time
 from typing import Any
 
+import safeio
 from .base import (
     TemplateCandidate,
     TemplateProvider,
@@ -36,8 +37,14 @@ _LOC_RE = re.compile(
     re.I,
 )
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
-_OG_IMG_RE = re.compile(r'property=["\']og:image["\']\s+content=["\']([^"\']+)["\']', re.I)
-_OG_DESC_RE = re.compile(r'property=["\']og:description["\']\s+content=["\']([^"\']+)["\']', re.I)
+_OG_IMG_RE = re.compile(
+    r'<meta[^>]+(?:property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']|content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\'])',
+    re.I,
+)
+_OG_DESC_RE = re.compile(
+    r'<meta[^>]+(?:property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']|content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\'])',
+    re.I,
+)
 _CAT_RE = re.compile(r"/category:([a-z0-9-]+)", re.I)
 _TAG_RE = re.compile(r"/tag:([a-z0-9-]+)", re.I)
 _DL_PAGE_RE = re.compile(
@@ -77,15 +84,15 @@ def _parse_detail_html(page_html: str, *, slug: str, source_url: str) -> dict[st
     title = re.sub(r"\s+Presentation\s+Template$", "", title, flags=re.I).strip() or raw_title
 
     m_img = _OG_IMG_RE.search(page_html or "")
-    cover_url = m_img.group(1).strip() if m_img else ""
+    cover_url = html_lib.unescape((m_img.group(1) or m_img.group(2) or "").strip()) if m_img else ""
 
     m_desc = _OG_DESC_RE.search(page_html or "")
-    desc = _strip_html(m_desc.group(1))[:160] if m_desc else ""
+    desc = _strip_html((m_desc.group(1) or m_desc.group(2) or ""))[:160] if m_desc else ""
 
     cats = list(dict.fromkeys(c.lower() for c in _CAT_RE.findall(page_html or "")))
     tags = list(dict.fromkeys(t.lower() for t in _TAG_RE.findall(page_html or "") if len(t) >= 3))
     m_dl = _DL_PAGE_RE.search(page_html or "")
-    dl_page = m_dl.group(1).strip() if m_dl else ""
+    dl_page = html_lib.unescape(m_dl.group(1).strip()) if m_dl else ""
 
     return {
         "title": title,
@@ -101,7 +108,7 @@ def _parse_detail_html(page_html: str, *, slug: str, source_url: str) -> dict[st
 def _extract_download_pptx_url(dl_html: str) -> str:
     m_pptx = _DIRECT_PPTX_RE.search(dl_html or "")
     if m_pptx:
-        u = m_pptx.group(1).strip()
+        u = html_lib.unescape(m_pptx.group(1).strip())
         if u.startswith("/"):
             u = BASE_URL + u
         return safe_url(u)
@@ -132,26 +139,17 @@ class GoogleSlidesThemesProvider(TemplateProvider):
         blob, _ = http_get(SITEMAP_URL, timeout=25, tries=2)
         items = _parse_sitemap_xml(blob.decode("utf-8", errors="replace"))
         if items:
-            tmp_path = None
             try:
-                os.makedirs(cache_dir, exist_ok=True)
-                fd, tmp_path = tempfile.mkstemp(prefix=".gst_", suffix=".tmp", dir=cache_dir)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(items, fh, ensure_ascii=False)
-                os.replace(tmp_path, cache_path)
-            except OSError:
-                if tmp_path and os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+                safeio.atomic_write_json(cache_path, items)
+            except Exception:
+                pass
         return items
 
     def _fetch_detail(self, entry: dict[str, str], score: float) -> TemplateCandidate | None:
         slug = entry["slug"]
         url = entry["url"]
         try:
-            blob, _ = http_get(url, timeout=18, tries=2, max_bytes=200000)
+            blob, _ = http_get(url, timeout=18, tries=2, max_bytes=1024 * 1024)
         except Exception:
             return None
         info = _parse_detail_html(blob.decode("utf-8", errors="replace"), slug=slug, source_url=url)
@@ -247,7 +245,7 @@ class GoogleSlidesThemesProvider(TemplateProvider):
     ) -> dict[str, Any]:
         target = candidate.pptx_url
         if not target and candidate.source_url:
-            blob, _ = http_get(candidate.source_url, timeout=20, tries=2, max_bytes=200000)
+            blob, _ = http_get(candidate.source_url, timeout=20, tries=2, max_bytes=1024 * 1024)
             info = _parse_detail_html(blob.decode("utf-8", errors="replace"), slug=candidate.slug, source_url=candidate.source_url)
             target = info["dl_page"]
         if not target:
@@ -255,7 +253,7 @@ class GoogleSlidesThemesProvider(TemplateProvider):
 
         # 若已是直接 .pptx 或 Google Slides export，直接下载；否则解析下载页提取直链
         if not re.search(r"(\.(?:pptx|potx)(?:\?|$)|/export/pptx)", target, re.I):
-            blob, _ = http_get(target, timeout=25, tries=2, max_bytes=250000)
+            blob, _ = http_get(target, timeout=25, tries=2, max_bytes=1024 * 1024)
             direct_url = _extract_download_pptx_url(blob.decode("utf-8", errors="replace"))
             if not direct_url:
                 raise RuntimeError(f"未在 GoogleSlidesThemes 下载页找到 .pptx 直链：{target}")

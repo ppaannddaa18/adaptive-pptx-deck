@@ -404,18 +404,20 @@ def _analyze_slide(slide, slide_no: int, total_slides: int, W: float, H: float) 
         has_img, r_id = _shape_has_blip(sh)
         if has_img:
             img_candidates.append((path, sh, r_id, box))
-            continue
 
         if sh.has_text_frame:
             txt = " ".join(sh.text_frame.text.split()).strip()
-            if txt:
+            ptype = _placeholder_type_id(sh)
+            is_text_ph = bool(getattr(sh, "is_placeholder", False)) and ptype in (1, 2, 3, 4, 7)
+            if txt or (is_text_ph and not has_img):
                 fpt = _max_font_pt(sh)
                 is_vert = _is_vertical_text(sh)
                 text_boxes.append(box)
                 text_items.append({
                     "shape": sh.name or "",
                     "shapePath": list(path),
-                    "text": txt,
+                    "text": txt or "(placeholder)",
+                    "isEmptyPlaceholder": (not bool(txt)),
                     "xPt": round(x, 1),
                     "yPt": round(y, 1),
                     "wPt": round(w, 1),
@@ -425,9 +427,38 @@ def _analyze_slide(slide, slide_no: int, total_slides: int, W: float, H: float) 
                     "isVertical": is_vert,
                     "areaRatio": round(area_ratio, 4),
                     "isPlaceholder": bool(getattr(sh, "is_placeholder", False)),
-                    "placeholderType": _placeholder_type_id(sh),
+                    "placeholderType": ptype,
                 })
                 continue
+        elif getattr(sh, "has_table", False):
+            tbl_txt = " ".join(
+                cell.text.strip()
+                for row in sh.table.rows
+                for cell in row.cells
+                if cell.text and cell.text.strip()
+            ).strip()
+            if tbl_txt:
+                text_boxes.append(box)
+                text_items.append({
+                    "shape": sh.name or "",
+                    "shapePath": list(path),
+                    "text": tbl_txt[:200],
+                    "isTable": True,
+                    "xPt": round(x, 1),
+                    "yPt": round(y, 1),
+                    "wPt": round(w, 1),
+                    "hPt": round(h, 1),
+                    "fontPt": 12.0,
+                    "maxChars": max(20, len(tbl_txt)),
+                    "isVertical": False,
+                    "areaRatio": round(area_ratio, 4),
+                    "isPlaceholder": False,
+                    "placeholderType": None,
+                })
+                continue
+
+        if has_img:
+            continue
 
         if area_ratio < 0.015 and w > 0 and h > 0:
             small_shape_count += 1
@@ -437,7 +468,14 @@ def _analyze_slide(slide, slide_no: int, total_slides: int, W: float, H: float) 
         for path, sh, r_id, box in img_candidates
     ]
     photo_slots = [s for s in image_slots if s["kind"] == "photo_slot"]
-    all_text = "\n".join(it["text"] for it in text_items)
+    # 分离页码/页脚占位符后再做 _AUX_RE 匹配，避免页脚含 "SlidesCarnival"/"Slidesgo" 署名误杀整套模板
+    aux_check_texts = [
+        it["text"]
+        for it in text_items
+        if it.get("placeholderType") not in (13, 15, 16)
+        and not (it["yPt"] > H * 0.88 and it["fontPt"] <= 11.0 and len(it["text"]) <= 80)
+    ]
+    all_text = "\n".join(aux_check_texts)
 
     # 1) 整页栅格图判定
     is_flattened_raster = (
@@ -731,11 +769,24 @@ def _merge_prior_review(old_idx: dict[str, Any], new_slides: list[dict[str, Any]
             s["isAuxiliary"] = prev["isAuxiliary"]
             s["auxReason"] = prev.get("auxReason", "")
             s["hasPhotoSlot"] = prev.get("hasPhotoSlot", s["hasPhotoSlot"])
+            prev_imgs = {tuple(im.get("shapePath") or ()): im.get("kind") for im in (prev.get("imageSlots") or [])}
             if not s["hasPhotoSlot"]:
                 for im in s.get("imageSlots") or []:
                     im["kind"] = "decor_art"
                 s["photoSlotCount"] = 0
                 s["decorImageCount"] = len(s.get("imageSlots") or [])
+            else:
+                for im in s.get("imageSlots") or []:
+                    k_path = tuple(im.get("shapePath") or ())
+                    if k_path in prev_imgs and prev_imgs[k_path] in ("photo_slot", "decor_art"):
+                        im["kind"] = prev_imgs[k_path]
+                photo_cnt = sum(1 for im in (s.get("imageSlots") or []) if im.get("kind") == "photo_slot")
+                if photo_cnt == 0 and (s.get("imageSlots") or []):
+                    best_im = max(s["imageSlots"], key=lambda x: float(x.get("areaRatio") or 0.0))
+                    best_im["kind"] = "photo_slot"
+                    photo_cnt = 1
+                s["photoSlotCount"] = photo_cnt
+                s["decorImageCount"] = len(s.get("imageSlots") or []) - photo_cnt
             s["manualOverride"] = True
     return True
 
@@ -892,8 +943,14 @@ def patch_index_review(
             entry["decorImageCount"] = len(entry.get("imageSlots") or [])
         elif "photo" in parts[1:]:
             entry["hasPhotoSlot"] = True
-            if int(entry.get("photoSlotCount") or 0) == 0:
-                entry["photoSlotCount"] = 1
+            img_slots = entry.get("imageSlots") or []
+            photo_cnt = sum(1 for im in img_slots if im.get("kind") == "photo_slot")
+            if photo_cnt == 0 and img_slots:
+                best_im = max(img_slots, key=lambda x: float(x.get("areaRatio") or 0.0))
+                best_im["kind"] = "photo_slot"
+                photo_cnt = 1
+            entry["photoSlotCount"] = photo_cnt if img_slots else 1
+            entry["decorImageCount"] = max(0, len(img_slots) - photo_cnt)
         entry["manualOverride"] = True
 
     if mark_reviewed:

@@ -24,7 +24,7 @@ from .base import (
 
 API_POSTS = "https://www.presentationgo.com/wp-json/wp/v2/posts"
 TEMPLATES_CATEGORY_ID = 3
-_DL_RE = re.compile(r'href="(https://www\.presentationgo\.com/download/[^"]+)"')
+_DL_RE = re.compile(r'href=["\'](https?://www\.presentationgo\.com/download/[^"\']+)["\']', re.I)
 
 
 def _strip_html(text: str) -> str:
@@ -66,10 +66,12 @@ class PresentationGoProvider(TemplateProvider):
 
         collected: list[TemplateCandidate] = []
         seen: set[int] = set()
+        last_err: Exception | None = None
         for p in phrases:
             try:
                 posts = self._query_api(p, per_page=max(limit, 8))
-            except Exception:
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
                 continue
             for post in posts:
                 pid = int(post.get("id") or 0)
@@ -114,6 +116,8 @@ class PresentationGoProvider(TemplateProvider):
                 ))
                 if len(collected) >= limit:
                     return collected
+        if not collected and last_err is not None:
+            raise last_err
         return collected[:limit]
 
     def fetch(
@@ -129,7 +133,7 @@ class PresentationGoProvider(TemplateProvider):
                 raise RuntimeError(f"PresentationGO 候选缺少详情页 URL：{candidate.template_id}")
             blob, _ = http_get(candidate.source_url, timeout=20, tries=2)
             page_html = blob.decode("utf-8", errors="replace")
-            links = list(dict.fromkeys(_DL_RE.findall(page_html)))
+            links = list(dict.fromkeys(html_lib.unescape(u) for u in _DL_RE.findall(page_html)))
             # 优先选非 google-slides 的 PowerPoint 下载链接
             ppt_links = [u for u in links if "google-slides" not in u.lower()]
             if not ppt_links:

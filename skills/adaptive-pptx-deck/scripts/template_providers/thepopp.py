@@ -15,6 +15,7 @@ import tempfile
 import time
 from typing import Any
 
+import safeio
 from .base import (
     TemplateCandidate,
     TemplateProvider,
@@ -29,17 +30,22 @@ BASE_URL = "https://thepopp.com"
 LIST_URLS = (
     f"{BASE_URL}/templates/",
     f"{BASE_URL}/templates/page/2/",
+    f"{BASE_URL}/templates/page/3/",
+    f"{BASE_URL}/templates/page/4/",
 )
 CACHE_TTL_SEC = 24 * 3600
 
-_ARTICLE_RE = re.compile(r'<article[^>]*class="([^"]*)"[^>]*>(.*?)</article>', re.S | re.I)
-_HREF_RE = re.compile(r'href="(https://thepopp\.com/templates/([a-z0-9-]+)/)"', re.I)
+_ARTICLE_RE = re.compile(r'<article[^>]*class=["\']([^"\']*)["\'][^>]*>(.*?)</article>', re.S | re.I)
+_HREF_RE = re.compile(r'href=["\'](https?://thepopp\.com/templates/([a-z0-9-]+)/)["\']', re.I)
 _TITLE_RE = re.compile(r"<h[23][^>]*>(.*?)</h[23]>", re.S | re.I)
-_IMG_RE = re.compile(r'src="(https://thepopp\.com/wp-content/uploads/[^"]+\.(?:jpg|jpeg|png|webp))"', re.I)
+_IMG_RE = re.compile(r'src=["\'](https?://thepopp\.com/wp-content/uploads/[^"\']+\.(?:jpg|jpeg|png|webp))["\']', re.I)
 _CAT_RE = re.compile(r"template_category-([a-z0-9-]+)", re.I)
 _TAG_RE = re.compile(r"template_tag-([a-z0-9-]+)", re.I)
-_DL_RE = re.compile(r'href="(https://thepopp\.com/download/\d+/?)"', re.I)
-_OG_IMG_RE = re.compile(r'property="og:image"\s+content="([^"]+)"', re.I)
+_DL_RE = re.compile(r'href=["\'](https?://thepopp\.com/download/\d+/?)["\']', re.I)
+_OG_IMG_RE = re.compile(
+    r'<meta[^>]+(?:property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']|content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\'])',
+    re.I,
+)
 _SLIDE_HINT_RE = re.compile(r"(\d{2,3})\s*\+?\s*(?:[a-z]+\s+){0,4}slides", re.I)
 
 # ThePopp 精品极简母版属于高度通用的演示母版；把风格/色调词与常见场景词建立弱匹配映射，
@@ -91,11 +97,11 @@ def _parse_listing_html(page_html: str) -> list[dict[str, Any]]:
 
 def _extract_download_url(detail_html: str) -> tuple[str, int | None, str]:
     m_dl = _DL_RE.search(detail_html or "")
-    dl_url = m_dl.group(1) if m_dl else ""
+    dl_url = html_lib.unescape(m_dl.group(1)) if m_dl else ""
     m_sc = _SLIDE_HINT_RE.search(detail_html or "")
     slide_count = int(m_sc.group(1)) if m_sc else None
     m_og = _OG_IMG_RE.search(detail_html or "")
-    og_img = m_og.group(1) if m_og else ""
+    og_img = html_lib.unescape((m_og.group(1) or m_og.group(2) or "")) if m_og else ""
     return dl_url, slide_count, og_img
 
 
@@ -123,26 +129,20 @@ class ThePoppProvider(TemplateProvider):
             try:
                 blob, _ = http_get(url, timeout=20, tries=2)
             except Exception:
-                continue
-            for it in _parse_listing_html(blob.decode("utf-8", errors="replace")):
+                break
+            parsed = _parse_listing_html(blob.decode("utf-8", errors="replace"))
+            if not parsed:
+                break
+            for it in parsed:
                 if it["slug"] not in seen:
                     seen.add(it["slug"])
                     items.append(it)
 
         if items:
-            tmp_path = None
             try:
-                os.makedirs(cache_dir, exist_ok=True)
-                fd, tmp_path = tempfile.mkstemp(prefix=".popp_", suffix=".tmp", dir=cache_dir)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(items, fh, ensure_ascii=False, indent=2)
-                os.replace(tmp_path, cache_path)
-            except OSError:
-                if tmp_path and os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+                safeio.atomic_write_json(cache_path, items)
+            except Exception:
+                pass
         return items
 
     def search(

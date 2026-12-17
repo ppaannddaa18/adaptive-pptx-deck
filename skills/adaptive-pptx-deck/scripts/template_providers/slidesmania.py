@@ -50,7 +50,7 @@ def _extract_pptx_url(content_html: str) -> str:
         return f"https://docs.google.com/presentation/d/{m.group(1)}/export/pptx"
     m2 = _DIRECT_PPTX_RE.search(content_html or "")
     if m2:
-        return m2.group(1)
+        return html_lib.unescape(m2.group(1))
     m3 = _GSLIDES_ID_RE.search(content_html or "")
     if m3:
         return f"https://docs.google.com/presentation/d/{m3.group(1)}/export/pptx"
@@ -143,13 +143,17 @@ class SlidesManiaProvider(TemplateProvider):
 
         collected: list[TemplateCandidate] = []
         seen: set[int] = set()
+        last_err: Exception | None = None
         for cat_id in (CAT_PRESENTATION, CAT_EDUCATION):
             for p in phrases:
                 try:
                     posts = self._query_api(cat_id, p, per_page=max(limit * 2, 8))
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
                     continue
                 self._parse_posts(posts, seen, collected, limit)
                 if len(collected) >= limit:
                     return collected[:limit]
+        if not collected and last_err is not None:
+            raise last_err
         return collected[:limit]
