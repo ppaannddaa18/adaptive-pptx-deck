@@ -44,6 +44,7 @@ import template_probe  # noqa: E402
 import theme_lint  # noqa: E402
 from template_providers.base import (  # noqa: E402
     MIN_EDITABLE_SLIDE_RATIO,
+    MIN_TEMPLATE_SLIDES,
     NonEditableTemplateError,
     assert_editable_pptx,
     file_sha256,
@@ -890,6 +891,7 @@ def index_template_dir(
         "editableRatio": edit_rep["editableRatio"],
         "flattenedRasterCount": flattened_cnt,
         "isFlattenedTemplate": False,
+        "hasUnauthorizedNotice": bool(edit_rep.get("hasUnauthorizedNotice")),
         "reviewed": kept_review,
         "contactSheet": contact_path if os.path.isfile(contact_path) else None,
         "slides": slides_meta,

@@ -16,6 +16,7 @@ from typing import Any
 
 from .base import (
     MIN_EDITABLE_SLIDE_RATIO,
+    MIN_TEMPLATE_SLIDES,
     TemplateCandidate,
     TemplateProvider,
     default_template_home,
@@ -42,7 +43,7 @@ def _inspect_local_file(path: str) -> tuple[bool, int | None, str]:
 
 
 def _index_marks_non_editable(idx_path: str) -> tuple[bool | None, int | None]:
-    """读取已有 template_index.json，判断其是否已被标记为不可编辑位图模板。"""
+    """读取已有 template_index.json，判断其是否已被标记为不可编辑位图、单页或未授权模板。"""
     if not os.path.isfile(idx_path):
         return None, None
     try:
@@ -50,7 +51,7 @@ def _index_marks_non_editable(idx_path: str) -> tuple[bool | None, int | None]:
             idx = json.load(fh)
         slides = idx.get("slides") or []
         total = len(slides)
-        if idx.get("isFlattenedTemplate") or total == 0:
+        if idx.get("isFlattenedTemplate") or idx.get("hasUnauthorizedNotice") or total < MIN_TEMPLATE_SLIDES:
             return True, total
         usable = int(idx.get("editableSlideCount") or 0)
         if usable == 0:
@@ -58,6 +59,8 @@ def _index_marks_non_editable(idx_path: str) -> tuple[bool | None, int | None]:
         ratio = idx.get("editableRatio")
         if ratio is not None and float(ratio) < MIN_EDITABLE_SLIDE_RATIO:
             return True, total
+        if "hasUnauthorizedNotice" not in idx:
+            return None, total
         return False, total
     except Exception:
         return None, None

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .base import (
     MIN_EDITABLE_SLIDE_RATIO,
+    MIN_TEMPLATE_SLIDES,
     NonEditableTemplateError,
     PROVIDER_REGISTRY,
     TemplateCandidate,
@@ -23,6 +24,7 @@ from . import thepopp  # noqa: F401
 
 __all__ = [
     "MIN_EDITABLE_SLIDE_RATIO",
+    "MIN_TEMPLATE_SLIDES",
     "NonEditableTemplateError",
     "PROVIDER_REGISTRY",
     "TemplateCandidate",

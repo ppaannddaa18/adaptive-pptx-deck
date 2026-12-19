@@ -768,6 +768,10 @@ class PlanBOfflineTests(unittest.TestCase):
         ph_el = nvpr.makeelement(qn("p:ph"))
         ph_el.set("type", "ftr")
         nvpr.append(ph_el)
+        # 合法模板至少包含 2 页；补充第 2 页使模板符合多页准入规则
+        s2_ph = prs.slides.add_slide(prs.slide_layouts[6])
+        tb_s2 = s2_ph.shapes.add_textbox(Pt(60), Pt(80), Pt(600), Pt(80))
+        tb_s2.text_frame.text = "Second Slide Title"
         prs.save(ph_pptx)
 
         idx = template_index.index_template_dir(ph_dir, template_id="ph_tpl", skip_render=True)
@@ -2597,6 +2601,167 @@ class PlanBOfflineTests(unittest.TestCase):
             with open(os.path.join(skill_root, "assets", "motion", prof_name), "r", encoding="utf-8") as fh:
                 prof = json.load(fh)
             self.assertFalse(any(r.get("id") == 30 for r in prof["roles"].values()))
+
+    def test_27_reject_single_slide_and_unauthorized_copy_templates(self):
+        """模板准入硬拦截：1 页模板或含 UNAUTHORIZED COPY / This file was copied without permission 提示页一律拒收。"""
+        from template_providers.base import assert_editable_pptx, file_sha256
+
+        # 1) 构造 1 页可编辑 PPTX（即使含有效文本框也必须拒收）
+        one_slide_pptx = os.path.join(self.root, "one_slide.pptx")
+        prs1 = Presentation()
+        prs1.slide_width = Pt(960)
+        prs1.slide_height = Pt(540)
+        s1 = prs1.slides.add_slide(prs1.slide_layouts[6])
+        tb1 = s1.shapes.add_textbox(Pt(60), Pt(80), Pt(600), Pt(120))
+        tb1.text_frame.text = "Single Slide Cover"
+        prs1.save(one_slide_pptx)
+
+        rep1 = quick_check_editable_pptx(one_slide_pptx)
+        self.assertFalse(rep1["isEditable"])
+        self.assertEqual(rep1["totalSlides"], 1)
+        self.assertFalse(rep1["hasUnauthorizedNotice"])
+        self.assertIn("1 页", rep1["reason"])
+        with self.assertRaises(NonEditableTemplateError):
+            assert_editable_pptx(one_slide_pptx, label="one_slide")
+
+        # 2) 构造 2 页模板，第 2 页含跨 run 拆分的 UNAUTHORIZED COPY 提示
+        unauth_pptx = os.path.join(self.root, "unauth_copy.pptx")
+        prs2 = Presentation()
+        prs2.slide_width = Pt(960)
+        prs2.slide_height = Pt(540)
+        sa = prs2.slides.add_slide(prs2.slide_layouts[6])
+        sa.shapes.add_textbox(Pt(60), Pt(80), Pt(600), Pt(80)).text_frame.text = "Normal Cover Slide"
+        sb = prs2.slides.add_slide(prs2.slide_layouts[6])
+        tbu = sb.shapes.add_textbox(Pt(60), Pt(80), Pt(700), Pt(160))
+        p_u = tbu.text_frame.paragraphs[0]
+        r_a = p_u.add_run()
+        r_a.text = "Unauth"
+        r_b = p_u.add_run()
+        r_b.text = "orized   Copy"
+        prs2.save(unauth_pptx)
+
+        rep2 = quick_check_editable_pptx(unauth_pptx)
+        self.assertFalse(rep2["isEditable"])
+        self.assertTrue(rep2["hasUnauthorizedNotice"])
+        self.assertEqual(rep2["unauthorizedNoticeSlides"], [2])
+
+        # 3) 构造 2 页模板，第 1 页 GroupShape 内含 "This file was copied without permission"
+        perm_pptx = os.path.join(self.root, "copied_without_permission.pptx")
+        prs3 = Presentation()
+        prs3.slide_width = Pt(960)
+        prs3.slide_height = Pt(540)
+        sc = prs3.slides.add_slide(prs3.slide_layouts[6])
+        grp = sc.shapes.add_group_shape()
+        grp.shapes.add_textbox(Pt(40), Pt(60), Pt(700), Pt(120)).text_frame.text = (
+            "Notice:\nThis file was copied   without permission."
+        )
+        sd = prs3.slides.add_slide(prs3.slide_layouts[6])
+        sd.shapes.add_textbox(Pt(60), Pt(80), Pt(600), Pt(80)).text_frame.text = "Second Slide"
+        prs3.save(perm_pptx)
+
+        rep3 = quick_check_editable_pptx(perm_pptx)
+        self.assertFalse(rep3["isEditable"])
+        self.assertTrue(rep3["hasUnauthorizedNotice"])
+        self.assertEqual(rep3["unauthorizedNoticeSlides"], [1])
+
+        # 4) 验证 import 与 fetch 均拒收且干净回滚，不在 library/ 或 catalog.json 留残留
+        cand_json = os.path.join(self.root, "bad_candidates.json")
+        with open(cand_json, "w", encoding="utf-8") as fh:
+            json.dump({
+                "candidates": [
+                    {
+                        "pick": 1,
+                        "template_id": "bad_fetch_one",
+                        "provider": "local",
+                        "slug": "bad-one",
+                        "title": "One Slide Bad",
+                        "local_path": one_slide_pptx,
+                    },
+                    {
+                        "pick": 2,
+                        "template_id": "bad_fetch_unauth",
+                        "provider": "local",
+                        "slug": "bad-unauth",
+                        "title": "Unauthorized Copy Bad",
+                        "local_path": unauth_pptx,
+                    },
+                    {
+                        "pick": 3,
+                        "template_id": "bad_fetch_perm",
+                        "provider": "local",
+                        "slug": "bad-perm",
+                        "title": "Copied Without Permission Bad",
+                        "local_path": perm_pptx,
+                    },
+                ]
+            }, fh, ensure_ascii=False)
+
+        for idx_pick, tid in ((1, "bad_fetch_one"), (2, "bad_fetch_unauth"), (3, "bad_fetch_perm")):
+            rc_f = template_hub.main([
+                "--template-home", self.home,
+                "fetch", "--from-search", cand_json, "--pick", str(idx_pick), "--skip-render",
+            ])
+            self.assertEqual(rc_f, 1)
+            self.assertFalse(os.path.exists(os.path.join(self.home, "library", tid)))
+
+        for bad_file, imp_name in (
+            (one_slide_pptx, "bad_imp_one"),
+            (unauth_pptx, "bad_imp_unauth"),
+            (perm_pptx, "bad_imp_perm"),
+        ):
+            rc_i = template_hub.main([
+                "--template-home", self.home,
+                "import", "--file", bad_file, "--name", imp_name, "--skip-render",
+            ])
+            self.assertEqual(rc_i, 1)
+            self.assertFalse(os.path.exists(os.path.join(self.home, "library", imp_name)))
+
+        # 5) local Provider 扫描 --local-dir 与历史库时自动跳过 1 页与未授权提示模板
+        mount_dir = os.path.join(self.root, "mount_bad_rules")
+        os.makedirs(mount_dir, exist_ok=True)
+        for src_f, dst_name in (
+            (one_slide_pptx, "one_slide.pptx"),
+            (unauth_pptx, "unauth.pptx"),
+            (perm_pptx, "perm.pptx"),
+            (self.tpl_pptx, "good_multi.pptx"),
+        ):
+            with open(src_f, "rb") as rf, open(os.path.join(mount_dir, dst_name), "wb") as wf:
+                wf.write(rf.read())
+        hits = LocalTemplateProvider().search(
+            "", limit=10, cache_dir=os.path.join(self.root, "c27"),
+            template_home=os.path.join(self.root, "empty_h27"), local_dir=mount_dir,
+        )
+        self.assertEqual([c.template_id for c in hits], ["local_good_multi"])
+
+        # 6) 即便手动写入 library 且附带旧版缺失 hasUnauthorizedNotice 字段的索引，template_bind 仍强制复检并拒收
+        stale_dir = os.path.join(self.home, "library", "stale_unauth")
+        os.makedirs(stale_dir, exist_ok=True)
+        stale_pptx = os.path.join(stale_dir, "template.pptx")
+        with open(unauth_pptx, "rb") as rf, open(stale_pptx, "wb") as wf:
+            wf.write(rf.read())
+        with open(os.path.join(stale_dir, "meta.json"), "w", encoding="utf-8") as fh:
+            json.dump({"templateId": "stale_unauth", "sha256": file_sha256(stale_pptx)}, fh)
+        with open(os.path.join(stale_dir, "template_index.json"), "w", encoding="utf-8") as fh:
+            json.dump({
+                "formatVersion": 2,
+                "isFlattenedTemplate": False,
+                "editableSlideCount": 2,
+                "editableRatio": 1.0,
+                "slides": [{"slide": 1}, {"slide": 2}],
+            }, fh)
+        with open(os.path.join(stale_dir, "theme.json"), "w", encoding="utf-8") as fh:
+            json.dump(template_probe.derive(stale_pptx), fh)
+
+        brief27 = os.path.join(self.root, "brief27.json")
+        with open(brief27, "w", encoding="utf-8") as fh:
+            json.dump({"pages": [{"archetype": "cover", "title": "测试"}]}, fh, ensure_ascii=False)
+        with self.assertRaises(NonEditableTemplateError):
+            template_index.index_template_dir(stale_dir, template_id="stale_unauth", skip_render=True)
+        with self.assertRaises(NonEditableTemplateError):
+            template_bind.build_hybrid(
+                brief27, os.path.join(self.root, "out27", "deck.pptx"),
+                template_id="stale_unauth", template_home=self.home,
+            )
 
 
 if __name__ == "__main__":

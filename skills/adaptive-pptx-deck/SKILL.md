@@ -92,7 +92,7 @@ python "$SK\scripts\template_index.py" --dir "$HOME\.adaptive-pptx\templates\lib
     --set-slide 3=agenda --set-slide 14=aux --mark-reviewed
 ```
 
-- **全链路禁位图模板**：`fetch`/`import`/`template_index`/`build_deck`/`local` 五道关口检测原生可编辑文本页占比，`<30%` 或为 0 直接拒收并回滚。
+- **全链路模板准入硬校验**：`fetch`/`import`/`template_index`/`build_deck`/`local` 五道关口检测原生可编辑文本页占比（`<30%` 或为 0），并拦截 1 页模板及含 `UNAUTHORIZED COPY` / `This file was copied without permission` 提示页，直接拒收并回滚。
 - 评分规则、槽位匹配、中文防溢出回退及 `<p:bg>` 继承细则见 `references/template-planb.md`。
 
 ### 第 3 步：建页（建完过门禁 3）
@@ -193,7 +193,7 @@ python "$SK\scripts\patch_deck.py" --deck "$OUT\corp.pptx" --out "$OUT\corp_patc
 10. **目标端不能有入场**：入场让形状在 t=0 隐藏，平滑接不住；链的起点补一个同拍入场。
 11. **自洽不等于覆盖**：交付前 `entrance_coverage` 必须 clean，未入画的可见形状要么补效果，要么写进 `allowedStatic`。
 12. **占位与降级不可交付**：存在 `a_bg_ph` / `a_bg_ph_t` / `c_fig*_ph` / `c_svg_ph` / `c_tbl_ph` 占位、`deck_shapes.json` 的 `warnings[]` 非空或 `degraded=true` 一律判 FAIL，`deliverable=false` 不得交付，`--no-com` 也不豁免。
-13. **选模必经人工确认，且严禁位图模板**：第 2 步生成 `candidates_contact.jpg` 后必须呈现给用户明确选定才可 `fetch --pick` 建页，禁止静默盲选或擅自跳过；全链路严禁整页位图模板（可编辑页占比 `<30%` 或为 0 一律硬拦截）。
+13. **选模必经人工确认，且严禁位图/异常模板**：第 2 步生成 `candidates_contact.jpg` 后必须呈现给用户明确选定才可 `fetch --pick` 建页，禁止静默盲选或擅自跳过；全链路严禁整页位图模板（可编辑页占比 `<30%` 或为 0）、1 页模板及含 `UNAUTHORIZED COPY` / `This file was copied without permission` 提示页的文件，一律硬拦截拒收。
 14. **四道质量门禁必经用户确认**：凡可能改变成品质量或数据可信度的关键节点——需求/风格/路径（门禁 1）、逐页 Action Title 论证链与模板选定（门禁 2）、建页审图与动效终确认（门禁 3）、依赖安装/工程降级/数据缺口与 `illustrative` 或 `--allow-terms` 豁免（门禁 4）——均须停下征得用户同意再执行（首轮已明示的项免重复追问）。
 15. **内容与逻辑底线（建页前过 `brief_lint.py`）**：正文页严禁标签式标题、AI 黑话套话（「赋能/抓手/闭环/底层逻辑/不是X而是Y」）、均质凑格与无溯源编造数据；建页前必须运行 `brief_lint.py` 并清零所有 `FAIL`，且不得未经用户同意擅自标 `data_mode: "illustrative"` 或 `--allow-terms` 绕过门禁。
 

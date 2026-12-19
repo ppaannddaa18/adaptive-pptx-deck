@@ -48,6 +48,7 @@ import units  # noqa: E402
 from retrofit import inventory as retrofit_inv  # noqa: E402
 from template_providers import (  # noqa: E402
     MIN_EDITABLE_SLIDE_RATIO,
+    MIN_TEMPLATE_SLIDES,
     NonEditableTemplateError,
     assert_editable_pptx,
     default_template_home,
@@ -1476,6 +1477,8 @@ def build_hybrid(
             if (
                 h.hexdigest() == str(meta_pre.get("sha256"))
                 and not idx_pre.get("isFlattenedTemplate")
+                and idx_pre.get("hasUnauthorizedNotice") is False
+                and len(idx_pre.get("slides") or []) >= MIN_TEMPLATE_SLIDES
                 and int(idx_pre.get("editableSlideCount") or 0) > 0
                 and float(idx_pre.get("editableRatio") or 0.0) >= MIN_EDITABLE_SLIDE_RATIO
             ):
@@ -1492,12 +1495,15 @@ def build_hybrid(
     idx_data = build_deck.load_json(idx_path)
     if (
         idx_data.get("isFlattenedTemplate")
+        or idx_data.get("hasUnauthorizedNotice")
+        or len(idx_data.get("slides") or []) < MIN_TEMPLATE_SLIDES
         or int(idx_data.get("editableSlideCount") or 0) == 0
         or (idx_data.get("editableRatio") is not None and float(idx_data["editableRatio"]) < MIN_EDITABLE_SLIDE_RATIO)
     ):
         raise NonEditableTemplateError(
-            f"拒绝使用非原生可编辑模板 {template_id!r}（editableSlideCount={idx_data.get('editableSlideCount')}，"
-            f"editableRatio={idx_data.get('editableRatio')}）。本技能禁止使用位图色板/死图模板。"
+            f"拒绝使用非原生可编辑或无效模板 {template_id!r}（slides={len(idx_data.get('slides') or [])}，"
+            f"editableSlideCount={idx_data.get('editableSlideCount')}，"
+            f"editableRatio={idx_data.get('editableRatio')}）。本技能禁止使用位图色板、单页或受限提示模板。"
         )
     meta = build_deck.load_json(meta_path) if os.path.isfile(meta_path) else {}
     src_theme = build_deck.normalize_theme(build_deck.load_json(theme_path))

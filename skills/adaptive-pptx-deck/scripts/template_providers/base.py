@@ -33,8 +33,13 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 ZIP_MAGIC = b"PK\x03\x04"
 PT_EMU = 12700.0
 MIN_EDITABLE_SLIDE_RATIO = 0.30
+MIN_TEMPLATE_SLIDES = 2
 
 _PAGE_NUM_RE = re.compile(r"^\s*(?:第?\s*\d{1,3}(?:\s*/\s*\d{1,3})?\s*页?|P\.?\s*\d{1,3})\s*$", re.I)
+_UNAUTHORIZED_COPY_RE = re.compile(
+    r"\b(?:unauthorized\s+copy|this\s+file\s+was\s+copied\s+without\s+permission)\b",
+    re.I,
+)
 
 
 class NonEditableTemplateError(RuntimeError):
@@ -395,8 +400,25 @@ def _iter_leaf_shapes_light(shapes):
         yield sh
 
 
-def quick_check_editable_pptx(source: str | bytes, *, min_ratio: float = MIN_EDITABLE_SLIDE_RATIO) -> dict[str, Any]:
-    """轻量检测 PPTX 是否为原生可编辑模板（无需渲染缩略图），识别并拒收整页位图模板。"""
+def _slide_plain_text(slide) -> str:
+    """提取幻灯片内全部段落文本（覆盖文本框、编组、表格等），归一化空白用于安全规则检测。"""
+    from pptx.oxml.ns import qn
+
+    paras: list[str] = []
+    for p_el in slide._element.iter(qn("a:p")):
+        ptxt = "".join(t.text or "" for t in p_el.iter(qn("a:t"))).strip()
+        if ptxt:
+            paras.append(ptxt)
+    return re.sub(r"\s+", " ", " ".join(paras)).strip()
+
+
+def quick_check_editable_pptx(
+    source: str | bytes,
+    *,
+    min_ratio: float = MIN_EDITABLE_SLIDE_RATIO,
+    min_slides: int = MIN_TEMPLATE_SLIDES,
+) -> dict[str, Any]:
+    """轻量检测 PPTX 是否为有效可用的原生可编辑模板，拒收整页位图、1 页模板及未授权复制提示页。"""
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
     from pptx.oxml.ns import qn
@@ -409,7 +431,10 @@ def quick_check_editable_pptx(source: str | bytes, *, min_ratio: float = MIN_EDI
 
     text_slides = 0
     flattened_slides = 0
-    for slide in prs.slides:
+    unauthorized_slides: list[int] = []
+    for slide_idx, slide in enumerate(prs.slides, 1):
+        if _UNAUTHORIZED_COPY_RE.search(_slide_plain_text(slide)):
+            unauthorized_slides.append(slide_idx)
         editable_tb = 0
         has_full_raster = False
         for sh in _iter_leaf_shapes_light(slide.shapes):
@@ -443,6 +468,14 @@ def quick_check_editable_pptx(source: str | bytes, *, min_ratio: float = MIN_EDI
     reason = ""
     if total == 0:
         reason = "模板不含任何幻灯片页（0 页）"
+    elif unauthorized_slides:
+        pages_str = ", ".join(str(n) for n in unauthorized_slides)
+        reason = (
+            f"模板第 {pages_str} 页包含未授权复制提示"
+            "（UNAUTHORIZED COPY / This file was copied without permission）"
+        )
+    elif total < min_slides:
+        reason = f"模板仅含 {total} 页（最低要求 {min_slides} 页，拒收单页模板或异常导出页）"
     elif text_slides == 0:
         reason = f"模板全部 {total} 页均无有效可编辑文本框（其中 {flattened_slides} 页为整页位图）"
     elif flattened_slides == total:
@@ -460,14 +493,28 @@ def quick_check_editable_pptx(source: str | bytes, *, min_ratio: float = MIN_EDI
         "flattenedSlides": flattened_slides,
         "editableRatio": ratio,
         "minRatio": min_ratio,
+        "minSlides": min_slides,
+        "unauthorizedNoticeSlides": unauthorized_slides,
+        "hasUnauthorizedNotice": bool(unauthorized_slides),
         "reason": reason,
     }
 
 
-def assert_editable_pptx(source: str | bytes, *, label: str = "", min_ratio: float = MIN_EDITABLE_SLIDE_RATIO) -> dict[str, Any]:
+def assert_editable_pptx(
+    source: str | bytes,
+    *,
+    label: str = "",
+    min_ratio: float = MIN_EDITABLE_SLIDE_RATIO,
+    min_slides: int = MIN_TEMPLATE_SLIDES,
+) -> dict[str, Any]:
     """校验失败直接抛出 ``NonEditableTemplateError``，用于 fetch/import/index/build 硬门禁。"""
-    rep = quick_check_editable_pptx(source, min_ratio=min_ratio)
+    rep = quick_check_editable_pptx(source, min_ratio=min_ratio, min_slides=min_slides)
     if not rep["isEditable"]:
+        if rep.get("hasUnauthorizedNotice") or rep["totalSlides"] < min_slides:
+            prefix = f"拒绝无效或受限模板（{label}）：" if label else "拒绝无效或受限模板："
+            raise NonEditableTemplateError(
+                f"{prefix}{rep['reason']}。请改选其他完整可用的原生可编辑 PPTX/POTX 模板。"
+            )
         prefix = f"拒绝非原生可编辑模板（{label}）：" if label else "拒绝非原生可编辑模板："
         raise NonEditableTemplateError(
             f"{prefix}{rep['reason']}。本技能禁止使用整页位图/死图模板，请改选原生可编辑 PPTX/POTX 模板。"
