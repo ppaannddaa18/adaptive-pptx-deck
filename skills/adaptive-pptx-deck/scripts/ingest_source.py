@@ -67,7 +67,7 @@ _METRIC_RE = re.compile(
 
 # 章节标题中的流程/对比/架构/时间/数据线索词（用于 design_spec 推荐版式与三路选路）
 _SVG_HINTS = re.compile(
-    r"(架构|拓扑|生态|飞轮|漏斗|闭环|蓝图|全景|引擎|系统图|技术栈|平台结构|链路|工作原理|"
+    r"(架构|拓扑|生态|飞轮|漏斗|蓝图|全景|引擎|系统图|技术栈|平台结构|链路|工作原理|"
     r"architecture|topology|ecosystem|flywheel|funnel|pipeline|framework|blueprint)",
     re.I,
 )
@@ -1527,14 +1527,17 @@ def generate_outline(
         f"- 可直接复用的源配图：{len(images)} 张；需补配图页：{len(missing_photos)} 页",
         f"- 量化事实台账：{len(metrics)} 条数字指标 + {len(tables)} 张结构化表格\n",
         "## 2. 逐页编排蓝图\n",
-        "| 页码 | 核心论点 / 标题 | 建议原型 | 三路通道 | 溯源事实/表格 | 复用源图 / 配图建议 | 选路理由 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "> **写作红线提醒**：下表「源章节主题」仅用于定位源材料，写入 `brief.json` 时**严禁直接照搬为标签式标题**；除封面/目录/尾页外，每页须在右侧改写为回答 *So What* 的整句 **Action Title**（详见 `references/content-craft.md`）。\n",
+        "| 页码 | 源章节主题（仅索引） | 待撰 Action Title（须改写为结论句） | 建议原型 | 三路通道 | 溯源事实/表格 | 复用源图 / 配图建议 | 选路理由 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for s in slides_plan:
         f_str = ", ".join(s.get("factIds") or []) or "-"
         img_str = ", ".join(s.get("imageIds") or []) or ("**需补配图**" if s.get("needPhoto") else "-")
+        exempt_arch = s["archetype"] in ("cover", "agenda", "section", "closing", "quote")
+        action_hint = "（门面/导航页，保留简洁主题）" if exempt_arch else "[待改写：主语 + 动作/因果/量化结论]"
         md.append(
-            f"| p{s['page']:02d} | {str(s['title']).replace('|', '/')} | `{s['archetype']}` "
+            f"| p{s['page']:02d} | {str(s['title']).replace('|', '/')} | {action_hint} | `{s['archetype']}` "
             f"| `{s['channel']}` | {f_str} | {img_str} | {s['reason']} |"
         )
 
@@ -1552,9 +1555,9 @@ def generate_outline(
             md.append(f"| {m['id']} | `{m['raw']}` | {m['source']} {m['location']} | {ctx} |")
 
     md.append("\n## 5. 下一步操作\n")
-    md.append("1. 审阅并按需增删本蓝图中的页面顺序、论点与通道分工；")
-    md.append("2. 据此编写 `$OUT/brief.json`（及需要时的 `svg_slides/*.svg`）；")
-    md.append("3. 运行 `template_hub.py search` 检索并交由用户确认模板后执行三路建页。\n")
+    md.append("1. 审阅本蓝图并为每一正文页拟定结论式标题（Action Title，参考 `references/content-craft.md`）；")
+    md.append("2. 据此编写 `$OUT/brief.json`（及需要时的 `svg_slides/*.svg`），量化数字须对应上表 `F001..` / `T01..`；")
+    md.append("3. 运行 `guide.py lint --out $OUT` 清零内容与溯源 FAIL 后，再执行 `template_hub.py search` 选模建页。\n")
 
     spec_md_path = os.path.join(src_dir, "design_spec.md")
     spec_json_path = os.path.join(src_dir, "design_spec.json")

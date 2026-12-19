@@ -18,7 +18,8 @@ $OUT = "<工作区绝对路径>\out"   # 产物目录，必须是绝对路径；
 
 python "$SK\scripts\guide.py" doctor                  # 检查依赖、PowerPoint、字体与 4 套主题/母版
 python "$SK\scripts\guide.py" demo --out "$OUT\demo"  # 用内置 15 页示例跑通全链路（默认 C-lite；可选 --pure-anim / --static-only）
-python "$SK\scripts\guide.py" init --out "$OUT" --yes # 生成起点 brief.json（可传 --title/--pages/--theme/--template）
+python "$SK\scripts\guide.py" init --out "$OUT" --yes # 生成起点 brief.json（可传 --title/--pages/--theme/--template/--no-data）
+python "$SK\scripts\guide.py" lint --out "$OUT"       # 建页前内容体检（Action Title / 反黑话 / 反均质 / 数据溯源）
 python "$SK\scripts\guide.py" next --out "$OUT"       # 任何一步不确定做什么时先跑这条
 ```
 
@@ -32,11 +33,11 @@ python "$SK\scripts\guide.py" next --out "$OUT"       # 任何一步不确定做
 
 1. **门禁 1 · 开工前需求与路径确认**：开工前与用户确认未明确的项——
    - **执行路径**：新建全套（是否先跑第 0 步 `ingest` 解析源文档，或直接写 `brief.json`）、存量 PPTX 改造补动效（`retrofit` 直入第 4 步），还是局部外科保真修改（`patch_deck.py` 仅改指定页）。
-   - **视觉与建页预期**：模板调性、是否用 `--brand-theme` 重映射品牌色、图表形态（默认 `native` 原生可编辑 vs `png`）、是否需配音（`narration_sync.py --with-narration --embed-audio`）；以及文案超模板容量时倾向「回退引擎保完整」还是「精简文案保模板装饰」。
+   - **视觉与建页预期**：模板调性、是否用 `--brand-theme` 重映射品牌色、图表形态（默认 `native` 原生可编辑 vs `png`）、是否需配音（`narration_sync.py --with-narration --embed-audio`）；文案超模板容量时默认优先「保结论完整（微扩标题/回退引擎）」，**严禁为迁就窄槽位把结论句砍成标签词**。
    - **动效初步意向**：四选一——① Morph + 页内动画（默认）、② 仅保留平滑 Morph（`--no-anim`）、③ 纯动画无 Morph（`--pure-anim`）、④ 纯静态交付（跳过第 4 步，`--static-only`）；若含动效，顺带确认档位（`restrained` / `energetic`）与左边缘进度轨（默认开启 vs `--no-rail`）。
-2. **门禁 2 · 第 2 步选模看图确认（强制）**：新建文稿时默认用 `template_hub.py search` 检索候选并生成 `candidates_contact.jpg`，用 `read_file` 筛选 3–6 个高匹配原生可编辑候选（附编号、来源、许可与风格特点）呈现给用户，**等待用户明确选定编号后**再执行 `fetch --pick`；严禁静默盲选或擅自退回内置主题。
+2. **门禁 2 · 内容论证链 + 选模看图确认（强制）**：完成 `brief.json` 且通过 `brief_lint.py`、并用 `template_hub.py search` 生成 `candidates_contact.jpg` 后，**必须在同一轮停下向用户呈现并等待明确答复**：① 逐页 **Action Title 论证链 + 原型 + 数据口径** 摘要（确认结论立场与页序无偏，避免建完页整套返工）；② 经 `read_file` 筛选的 3–6 个原生可编辑模板候选（附编号、来源、许可与风格）。**待用户确认大纲与模板编号后**再执行 `fetch --pick` 与建页（若使用内置主题/本地母版跳过选模，也须在建页前单独确认逐页 Action Title 论证链）；严禁静默盲选或擅自退回内置主题。
 3. **门禁 3 · 建页后静态审图 + 第 4 步动效终确认**：第 3 步建完后先跑 `render_qa.py` 并用 `read_file` 逐页检查 `slide-*.png`，向用户汇报页面布局、模板回退情况与关键视觉效果，**最终确认第 4 步动效模式、档位与 `--no-rail`** 后再执行 `morph_first.py`（存量 `retrofit` 直入第 4 步前同样须确认此项）。
-4. **门禁 4 · 质量降级止损门禁**：运行中若触发可能降低成品质量的降级事件——缺包需安装、缺 PowerPoint COM 需降级 `--static-only`、模板回退率过高、配图检索无果需改用 `ai_image` 或无图降级——必须立即停下如实说明影响并征得用户同意，严禁静默降级后当成完整成品交付。
+4. **门禁 4 · 质量与数据降级止损门禁**：运行中若触发可能降低成品质量或可信度的降级事件——缺包需安装、缺 PowerPoint COM 需降级 `--static-only`、模板回退率过高、配图检索无果需改 `ai_image`/无图降级、**无真实源数据或 `UNVERIFIED_NUMBER` 需改定性页/补数/授权 `illustrative` 假设测算、或需 `--allow-terms` 放行源词**——必须立即停下如实说明影响并征得用户同意，**严禁擅自加 `data_mode: "illustrative"` 编造数字、擅自放行黑话或静默降级交付**。
 
 - **交付校验**：交付前复跑 `inspect_deck.py`（及 Morph 模式的 `morph_audit.py`），退出码 `0` 且 `deliverable=true`、`incomplete=0` 才算通过（红线 6）；用 `read_file` 逐页检查 `slide-*.png`；交付时写明「动效节奏未经人工观看」（红线 7）。
 
@@ -54,15 +55,20 @@ python "$SK\scripts\guide.py" outline --out "$OUT"   # 单独重生成 $OUT\sour
 - `ingest_source.py` 提取正文（`source_bundle.md`）、表格、带量纲量化台账（`data_facts.json`，`F001..`）及有效配图（`assets_manifest.json`，自动剔除 `<150px` 垃圾图、纯色块与页眉 logo）。
 - `design_spec.md` 给出逐页原型、三路路由建议（硬性把关 `svg` 比例 ≤ 30%）及需补配图清单。
 
-### 第 1 步：写简报（`brief.json`）
+### 第 1 步：写简报（`brief.json`）并过内容体检（`brief_lint.py`）
 
-详细字段见 `references/schemas.md`。动代码前定三件事：
+详细字段见 `references/schemas.md`，写作铁律见 `references/content-craft.md`。动代码前守住四件事：
 
-1. **页数与分节**：一个论点一页，页数完全由 `pages` 决定。
-2. **17 种版式原型与三路混合编排**：`cover / section / agenda / kpis / split / process / steps / compare / timeline / bullets / closing / quote / bignumber / grid / matrix / table / svg`。
+1. **结论式标题（Action Title）**：除 `cover`/`section`/`agenda`/`closing`/`quote` 外，每页 `title` 必须是完整判断句（回答 So What，14–34 字，可两行），严禁满屏《市场分析》《落地保障》《核心指标》类标签或《怎么选》类空疑问。
+2. **去 AI 腔与反均质**：禁用「赋能/抓手/闭环/底层逻辑/协同增效/全方位提升」等黑话与「不是 X，而是 Y」套路；打破每条都写 30 字的齐平排比，善用条目级 `"emphasis": true` 拉开主次详略，绝不为凑齐格子硬编要点。
+3. **17 种版式原型与三路混合编排**：`cover / section / agenda / kpis / split / process / steps / compare / timeline / bullets / closing / quote / bignumber / grid / matrix / table / svg`。
    - **三路路由**：封面/章节/叙事页（65–85%）走 `template` 克隆原页或标准 `engine`；数据密集页（`kpis`/`matrix`/`compare`/`table`/含 `charts`）走 `engine`（默认输出 **PowerPoint 原生可编辑图表与表格**，含 `band` 阴影带或 `render: "png"` 时自动回退 `matplotlib` PNG；`process`/`steps`/`grid` 支持 `icon` 离线矢量图标）；复杂架构/拓扑/信息图（15–35%）走 `archetype: "svg"`（经 `svg_lint.py` → `svg_to_dml.py` 扁平编译为原生 DrawingML，见 `references/svg-contract.md`）。
-   - **页面控制参数**：`flip`（默认焦点色块在右避开左侧进度轨）、`highlight`（`compare` 推荐列 `a|b`；`matrix` 高亮象限 `0..3`）、`current`（`timeline` 当前节点）、`lead`（`kpis` 右侧导语）、顶层 `nav`（`section` ≥ 2 自动章节导航，`section` 可配 `nav_label`）、`notes`（演讲者备注）、`side_image`（`agenda`/`steps`/`bullets` 左下角照片卡）、`bg_mode`（默认 `"native"` 烘焙至 `<p:bg>`）、`chrome`（`svg` 页 `"full"|"furniture"|"none"`）、顶层 `chart_render`（默认 `"native"`）。
-3. **数据边界**：所有数字必须可溯源；图表数据写进 `charts`（每组 `series[].values` 必须与 `categories` 等长），不留给模型即兴发挥。
+   - **页面控制参数**：`flip`、`highlight`、`current`、`lead`、`emphasis`（`process`/`bullets`/`steps`/`grid` 主重点高亮）、`data_mode`（`"sourced"|"illustrative"`）、`fact_refs[]`、顶层 `nav`、`notes`、`side_image`、`bg_mode`（默认 `"native"`）、`chrome`、顶层 `chart_render`（默认 `"native"`）。
+4. **数据边界与建页前体检**：有 Step 0 `data_facts.json` 时数字必须可溯源；无源数据时禁编趋势曲线或大数字（改用定性版式，仅演示测算可显式标 `"data_mode": "illustrative"` 并在脚注披露）。写完立即运行内容体检，清零全部 `FAIL` 后再建页：
+
+```powershell
+python "$SK\scripts\brief_lint.py" --brief "$OUT\brief.json" --json "$OUT\build\brief_lint.json"
+```
 
 ### 第 2 步：挑选并绑定在线/本地模板（方案 B · 门禁 2）
 
@@ -92,8 +98,8 @@ python "$SK\scripts\template_index.py" --dir "$HOME\.adaptive-pptx\templates\lib
 ### 第 3 步：建页（建完过门禁 3）
 
 ```powershell
-# 绑定确认的 template_id 执行三路混合建页（也可写进 brief.json 顶层 "templateId"）
-python "$SK\scripts\build_deck.py" --brief "$OUT\brief.json" --template-id "<template_id>" --out "$OUT\deck.pptx"
+# 绑定确认的 template_id 执行三路混合建页（也可写进 brief.json 顶层 "templateId"；加 --strict-content 强制阻断内容 FAIL）
+python "$SK\scripts\build_deck.py" --brief "$OUT\brief.json" --template-id "<template_id>" --strict-content --out "$OUT\deck.pptx"
 
 # Brand / Layout 解耦混搭：借用版式，重映射品牌色与字体（先校验 WCAG）
 python "$SK\scripts\template_hub.py" brand-check --brand-theme navy-gold --template-id "<template_id>"
@@ -188,12 +194,14 @@ python "$SK\scripts\patch_deck.py" --deck "$OUT\corp.pptx" --out "$OUT\corp_patc
 11. **自洽不等于覆盖**：交付前 `entrance_coverage` 必须 clean，未入画的可见形状要么补效果，要么写进 `allowedStatic`。
 12. **占位与降级不可交付**：存在 `a_bg_ph` / `a_bg_ph_t` / `c_fig*_ph` / `c_svg_ph` / `c_tbl_ph` 占位、`deck_shapes.json` 的 `warnings[]` 非空或 `degraded=true` 一律判 FAIL，`deliverable=false` 不得交付，`--no-com` 也不豁免。
 13. **选模必经人工确认，且严禁位图模板**：第 2 步生成 `candidates_contact.jpg` 后必须呈现给用户明确选定才可 `fetch --pick` 建页，禁止静默盲选或擅自跳过；全链路严禁整页位图模板（可编辑页占比 `<30%` 或为 0 一律硬拦截）。
-14. **四道质量门禁必经用户确认**：凡可能改变成品质量的关键节点——路径与风格选择（门禁 1）、模板选定（门禁 2）、建页审图与动效模式/档位/进度轨终确认（门禁 3）、依赖安装与任何质量降级止损（门禁 4）——均须先征得用户同意再执行（首轮已明示的项免重复追问）。
+14. **四道质量门禁必经用户确认**：凡可能改变成品质量或数据可信度的关键节点——需求/风格/路径（门禁 1）、逐页 Action Title 论证链与模板选定（门禁 2）、建页审图与动效终确认（门禁 3）、依赖安装/工程降级/数据缺口与 `illustrative` 或 `--allow-terms` 豁免（门禁 4）——均须停下征得用户同意再执行（首轮已明示的项免重复追问）。
+15. **内容与逻辑底线（建页前过 `brief_lint.py`）**：正文页严禁标签式标题、AI 黑话套话（「赋能/抓手/闭环/底层逻辑/不是X而是Y」）、均质凑格与无溯源编造数据；建页前必须运行 `brief_lint.py` 并清零所有 `FAIL`，且不得未经用户同意擅自标 `data_mode: "illustrative"` 或 `--allow-terms` 绕过门禁。
 
 ---
 
 ## 需要更细时（按需查阅）
 
+- `references/content-craft.md`：Action Title 结论式标题、去 AI 腔禁词表、反均质化详略与数据溯源写作契约。
 - `references/template-planb.md`：7 大在线源与本地库规则、槽位绑定、建页降级契约、Preview Studio、`--static-only` 与配音。
 - `references/motion-and-qa.md`：`morph_first.py` 完整开关表、组件编排细则、拆步命令、四态退出码、`probe_motion.py` 指标与手工 `shapes.json` 脚本。
 - `references/schemas.md`：brief / theme / profile / spec / morph 完整字段与版式槽位。
@@ -208,15 +216,20 @@ python "$SK\scripts\patch_deck.py" --deck "$OUT\corp.pptx" --out "$OUT\corp_patc
 ## 最短可用命令链
 
 ```powershell
-# 1) 门禁 2：并发检索在线原生可编辑源与本地库（展示 candidates_contact.jpg 给用户，等待确认编号）
-python "$SK\scripts\template_hub.py" search --q "自然 科普 动物" --source all --limit 20 --out "$OUT\build\tpl_search"
+# 0) 写完 brief.json 后先过内容质量体检（清零 FAIL；遇数据缺口/需 illustrative/allow-terms 须走门禁 4 询问用户）
+python "$SK\scripts\brief_lint.py" --brief "$OUT\brief.json" --json "$OUT\build\brief_lint.json"
 
-# 2) 用户确认后拉取模板入库并自动建索引
+# 1) 并发检索在线原生可编辑源与本地库，生成联系表
+python "$SK\scripts\template_hub.py" search --q "自然 科普 动物" --source all --limit 20 --out "$OUT\build\tpl_search"
+# ⏸ [门禁 2 强制暂停] 呈现「逐页 Action Title 论证链 + 3–6 个模板候选（查看 candidates_contact.jpg）」，等待用户明确确认后再继续！
+
+# 2) 用户确认大纲与模板编号后拉取入库并自动建索引
 python "$SK\scripts\template_hub.py" fetch --from-search "$OUT\build\tpl_search\candidates.json" --pick <用户确认编号>
 
-# 3) 方案 B 混合建页 + 门禁 3 静态审图
-python "$SK\scripts\build_deck.py" --brief "$OUT\brief.json" --template-id "<template_id>" --out "$OUT\deck.pptx"
+# 3) 方案 B 混合建页（带 --strict-content 内容硬门禁）+ 静态审图
+python "$SK\scripts\build_deck.py" --brief "$OUT\brief.json" --template-id "<template_id>" --strict-content --out "$OUT\deck.pptx"
 python "$SK\scripts\render_qa.py" --deck "$OUT\deck.pptx" --out "$OUT\qa_before"
+# ⏸ [门禁 3 强制暂停] 用 read_file 逐页审图并向用户汇报，最终确认动效模式、档位与 --no-rail 后再继续！
 
 # 4) 按门禁 3 用户确认的动效模式执行（默认 Morph+动画；若选仅平滑加 --no-anim，纯动画加 --pure-anim，纯静态则跳过本步）
 python "$SK\scripts\morph_first.py" --deck "$OUT\deck.pptx" `

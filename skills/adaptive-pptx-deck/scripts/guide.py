@@ -1,9 +1,10 @@
-"""新手引导：体检、源材料解析与蓝图、生成起点简报、跑通示例、告诉你下一步做什么。
+"""新手引导：体检、源材料解析与蓝图、生成起点简报、内容门禁、跑通示例、告诉你下一步做什么。
 
-六条命令：
+七条命令：
   python scripts/guide.py doctor                             检查环境和依赖
   python scripts/guide.py ingest --input a.pdf --out out     解析 PDF/DOCX/PPTX/URL 为结构化源包（Step 0）
   python scripts/guide.py outline --out out                  生成逐页策略蓝图 design_spec.md
+  python scripts/guide.py lint --out out                     建页前内容与逻辑体检（Action Title/反黑话/溯源）
   python scripts/guide.py demo                               用内置示例跑通全链路
   python scripts/guide.py init --yes                         生成一份可编辑的起点简报
   python scripts/guide.py next --out out                     根据已有产物提示下一步
@@ -394,136 +395,149 @@ def _content_page(kind, index):
     tag = f"第 {index} 页"
     if kind == "kpis":
         return {
-            "archetype": "kpis", "kicker": "Key Numbers", "title": "三个数字先看结论",
+            "archetype": "kpis", "kicker": "Key Numbers",
+            "title": "[待改写为结论句：写出核心指标指向的业务判断，勿写'核心指标']",
             "items": [
-                {"label": "指标一", "value": "00.0", "unit": "%", "note": "一句话说明它意味着什么"},
-                {"label": "指标二", "value": "0.00", "unit": "次", "note": "一句话说明它意味着什么"},
-                {"label": "指标三", "value": "0.0", "unit": "%", "note": "一句话说明它意味着什么"},
+                {"label": "[待填主角指标]", "value": "[待填真实值]", "unit": "%", "note": "[待填同比或业务含义]"},
+                {"label": "[待填支撑指标]", "value": "[待填真实值]", "unit": "次", "note": "[待填关键变化]"},
+                {"label": "[待填边界指标]", "value": "[待填真实值]", "unit": "%", "note": "[待填风险或口径]"},
             ],
-            "footnote": f"{tag}：把占位数字换成你的真实数据",
+            "footnote": f"{tag}：[待填数据来源与统计口径]",
         }
     if kind == "split":
         return {
-            "archetype": "split", "kicker": "Evidence", "title": "一页只讲一个判断",
-            "body_heading": "读图要点",
-            "body": "把这一页的结论写成一句话，再用图或照片证明它。",
+            "archetype": "split", "kicker": "Evidence",
+            "title": "[待改写为结论句：一句话给出本页读图判断，回答 So What]",
+            "body_heading": "[待填核心观察]",
+            "body": "[待填主论据：用源文档事实或图表趋势支撑标题结论]",
             "blocks": [
-                {"h": "第一层", "t": "先描述现象：发生了什么。"},
-                {"h": "第二层", "t": "再解释原因：为什么会这样。"},
+                {"h": "[待填核心驱动因素]", "t": "[待填展开说明：写明原因、量化贡献或边界条件]"},
+                {"h": "[待填次要补充]", "t": "[待填一句短结论，不必与上一条凑齐字数]"},
             ],
-            "callout": "结论：把这句话换成你的判断。",
+            "callout": "[待填底线结论或下一步判断]",
             "footnote": f"{tag}：在页面里加 chart 或 image 就会自动排图",
         }
     if kind == "process":
         return {
-            "archetype": "process", "kicker": "Actions", "title": "三条动作，按优先级推进",
+            "archetype": "process", "kicker": "Actions",
+            "title": "[待改写为结论句：先做什么止血、再做什么见效，勿写'推进路径']",
             "steps": [
-                {"h": "动作一", "t": "写清楚谁来做、什么时候做完。"},
-                {"h": "动作二", "t": "写清楚衡量标准和验收口径。"},
-                {"h": "动作三", "t": "写清楚失败时怎么回退。"},
+                {"h": "[待填第一步具体动作]", "t": "[待填展开：写清楚谁来做、截止时间与量化目标]"},
+                {"h": "[待填第二步动作]", "t": "[待填验收口径]"},
+                {"h": "[待填第三步回退条件]", "t": "[待填未达阈值时的止损动作]"},
             ],
-            "footnote": f"{tag}：动作要能被下个周期的数字验证",
+            "footnote": f"{tag}：只有 2 步就删掉第 3 步，不要凑格",
         }
     if kind == "compare":
         return {
-            "archetype": "compare", "kicker": "Comparison", "title": "两个方案怎么选",
-            "heads": ["方案 A", "方案 B"],
+            "archetype": "compare", "kicker": "Comparison",
+            "title": "[待改写为结论句：直接写推荐哪个方案及关键优势，勿写'怎么选']",
+            "heads": ["[待填备选方案 A]", "[待填推荐方案 B]"],
             "rows": [
-                {"label": "成本", "a": "低", "b": "中"},
-                {"label": "见效", "a": "慢", "b": "快"},
-                {"label": "风险", "a": "可控", "b": "较高"},
+                {"label": "[待填维度1]", "a": "[待填 A 表现]", "b": "[待填 B 优势]"},
+                {"label": "[待填维度2]", "a": "[待填 A 表现]", "b": "[待填 B 优势]"},
+                {"label": "[待填取舍代价]", "a": "[待填 A 风险]", "b": "[待填 B 短期代价]"},
             ],
-            "footnote": f"{tag}：对比页只留三个维度，多了没人看",
+            "footnote": f"{tag}：对比页聚焦 2–4 个决定性维度",
         }
     if kind == "timeline":
         return {
-            "archetype": "timeline", "kicker": "Roadmap", "title": "接下来怎么走",
+            "archetype": "timeline", "kicker": "Roadmap",
+            "title": "[待改写为结论句：写明关键节点与里程碑交付物，勿写'怎么走']",
             "items": [
-                {"phase": "Q1", "text": "完成第一步"},
-                {"phase": "Q2", "text": "验证关键假设"},
-                {"phase": "Q3", "text": "扩大有效动作"},
-                {"phase": "Q4", "text": "复盘并滚动下一轮"},
+                {"phase": "Q1", "text": "[待填阶段可验收交付物]"},
+                {"phase": "Q2", "text": "[待填验证指标或切换动作]"},
+                {"phase": "Q3", "text": "[待填扩面条件与目标]"},
+                {"phase": "Q4", "text": "[待填复盘口径]"},
             ],
-            "footnote": f"{tag}：每个节点都要有一个可交付物",
+            "footnote": f"{tag}：每个节点都要有明确可交付物",
         }
     if kind == "section":
         return {
-            "archetype": "section", "number": "02", "title": "第二部分",
-            "subtitle": "把这一部分要回答的问题写在这里",
+            "archetype": "section", "number": "02", "title": "[待填章节主题]",
+            "subtitle": "[待填本节核心判断或要回答的问题]",
         }
     if kind == "quote":
         return {
             "archetype": "quote",
-            "quote": "把最有力量的一句核心判断或金句放在这里。",
-            "attribution": "发言人 / 会议纪要",
+            "quote": "[待填最有力量的一句核心判断或原文引语]",
+            "attribution": "[待填发言人 / 来源纪要]",
         }
     if kind == "bignumber":
         return {
-            "archetype": "bignumber", "kicker": "Focus", "title": "用一个焦点数字定调",
-            "value": "72", "unit": "%", "label": "核心指标说明",
-            "text": "解释这个数字背后的决定性原因与业务含义。",
-            "note": f"{tag}：统计口径与周期",
+            "archetype": "bignumber", "kicker": "Focus",
+            "title": "[待改写为结论句：用这个关键数字给出定调判断]",
+            "value": "[待填真实值]", "unit": "%", "label": "[待填指标名称]",
+            "text": "[待填解释这个数字背后的决定性原因与业务含义]",
+            "note": f"{tag}：[待填统计口径与来源]",
         }
     if kind == "grid":
         return {
-            "archetype": "grid", "kicker": "Breakdown", "title": "多维度并行展示",
+            "archetype": "grid", "kicker": "Breakdown",
+            "title": "[待改写为结论句：点出各维度里最突出的分化或主战场]",
             "items": [
-                {"h": "维度一", "t": "简明结论放在这里。"},
-                {"h": "维度二", "t": "简明结论放在这里。"},
-                {"h": "维度三", "t": "简明结论放在这里。"},
+                {"h": "[待填核心主战场]", "t": "[待填重点展开：可设 emphasis=true 拉开主次]", "emphasis": True},
+                {"h": "[待填次要维度]", "t": "[待填简短判断]"},
+                {"h": "[待填趋势亮点]", "t": "[待填一句话证据]"},
             ],
-            "footnote": f"{tag}：grid 支持 2-6 张卡片并可带图",
+            "footnote": f"{tag}：无真实数据时勿硬填图表，删去多余卡片",
         }
     if kind == "matrix":
         return {
-            "archetype": "matrix", "kicker": "Matrix", "title": "四象限取舍与定位",
-            "x_label": "可行性（低 → 高）", "y_label": "影响度", "highlight": 1,
+            "archetype": "matrix", "kicker": "Matrix",
+            "title": "[待改写为结论句：写明优先加码哪一象限、清退哪一象限]",
+            "x_label": "[待填横轴（低 → 高）]", "y_label": "[待填纵轴]", "highlight": 1,
             "quadrants": [
-                {"h": "左上象限", "t": "高影响但低可行，先做前提拆解。"},
-                {"h": "右上象限（重点）", "t": "高影响高可行，优先投入资源。"},
-                {"h": "左下象限", "t": "双低象限，暂缓或淘汰。"},
-                {"h": "右下象限", "t": "低影响高可行，标准化处理。"},
+                {"h": "[待填左上象限]", "t": "[待填边界策略]"},
+                {"h": "[待填右上重点象限]", "t": "[待填核心资源倾斜举措，可展开说明]"},
+                {"h": "[待填左下清退象限]", "t": "[待填退出节奏]"},
+                {"h": "[待填右下标准化象限]", "t": "[待填限额规则]"},
             ],
-            "footnote": f"{tag}：highlight 取 0..3 高亮重点象限",
+            "footnote": f"{tag}：没有正交二维逻辑时请改用 compare 或 bullets",
         }
     if kind == "steps":
         return {
-            "archetype": "steps", "kicker": "Steps", "title": "分步实施路径",
+            "archetype": "steps", "kicker": "Governance",
+            "title": "[待改写为结论句：写明用什么硬机制或红线锁住执行]",
             "steps": [
-                {"h": "第一步", "t": "明确输入边界与验收标准。"},
-                {"h": "第二步", "t": "按阶段推进核心任务并产出中间产物。"},
-                {"h": "第三步", "t": "对照核查清单完成校验与交付。"},
+                {"h": "[待填首要熔断机制]", "t": "[待填具体触发阈值、责任岗位与自动动作]", "emphasis": True},
+                {"h": "[待填协同检查点]", "t": "[待填频次与验收口径]"},
+                {"h": "[待填兜底措施]", "t": "[待填短句说明]"},
             ],
-            "takeaway": "把实施步骤压缩到 3–4 步，每步一句话说明产出。",
-            "footnote": f"{tag}：步骤页适合展示先后顺序与执行路径",
+            "takeaway": "[待填执行总原则：一句话落地标准]",
+            "footnote": f"{tag}：不凑步数，2–4 条有主有次即可",
         }
     if kind == "table":
         return {
-            "archetype": "table", "kicker": "Table", "title": "关键指标与方案对照表",
-            "headers": ["维度", "当前基线", "目标方案", "预期收益"],
+            "archetype": "table", "kicker": "Table",
+            "title": "[待改写为结论句：总结表格最核心的对比差距或胜出项]",
+            "headers": ["[待填维度]", "[待填现状基线]", "[待填目标方案]", "[待填量化差异]"],
             "rows": [
-                ["效率", "2.4 天", "0.5 天", "提速 4.8x"],
-                ["准确率", "91.2%", "98.5%", "+7.3pp"],
-                ["成本", "100 万", "68 万", "-32%"],
+                ["[待填项 1]", "[待填真实值]", "[待填真实值]", "[待填差值]"],
+                ["[待填项 2]", "[待填真实值]", "[待填真实值]", "[待填差值]"],
+                ["[待填项 3]", "[待填真实值]", "[待填真实值]", "[待填差值]"],
             ],
             "highlight_col": 3,
-            "takeaway": "原生表格支持在 PowerPoint 中逐格直接编辑，适合呈现多维明细数据。",
-            "footnote": f"{tag}：把示例行列替换为真实明细数据",
+            "takeaway": "[待填表格结论：一行点破读表重点]",
+            "footnote": f"{tag}：[待填明细数据来源]",
         }
     return {
-        "archetype": "bullets", "kicker": "Points", "title": "这一页要说明什么",
-        "takeaway": "一句话结论放在最上面。",
+        "archetype": "bullets", "kicker": "Points",
+        "title": "[待改写为结论句：用一句话总结本页核心观点]",
+        "takeaway": "[待填核心判断锚点]",
         "items": [
-            {"h": "要点一", "t": "一句完整的话，不要只写名词。"},
-            {"h": "要点二", "t": "一句完整的话，不要只写名词。"},
-            {"h": "要点三", "t": "一句完整的话，不要只写名词。"},
+            {"h": "[待填最关键论点]", "t": "[待填重点展开：含具体对象、动作或阈值]", "emphasis": True},
+            {"h": "[待填次要论点]", "t": "[待填短句说明，不必凑字数]"},
+            {"h": "[待填边界约束]", "t": "[待填简短补充]"},
         ],
-        "footnote": f"{tag}：要点页适合解释，不适合堆数字",
+        "footnote": f"{tag}：写完后运行 guide.py lint 清零全部占位符与内容告警",
     }
 
 
 CONTENT_CYCLE = ("kpis", "bullets", "process", "compare", "timeline", "split",
                  "table", "bignumber", "grid", "matrix", "quote", "steps")
+QUALITATIVE_CYCLE = ("bullets", "split", "compare", "process", "timeline",
+                     "steps", "grid", "quote")
 
 
 def _section_slots(content):
@@ -546,13 +560,14 @@ def _section_slots(content):
     return tuple(sorted(slots))
 
 
-def _make_brief(title, subtitle, pages, theme, template):
+def _make_brief(title, subtitle, pages, theme, template, *, no_data=False):
     content = max(1, pages - 2)  # 封面 + 收尾各占一页
     body = []
     section_no = 0
     cycle_idx = 0
     numerals = "一二三四五六七八九十"
     section_slots = _section_slots(content)
+    cycle = QUALITATIVE_CYCLE if no_data else CONTENT_CYCLE
     for i in range(content):
         if i == 0:
             body.append({
@@ -567,7 +582,7 @@ def _make_brief(title, subtitle, pages, theme, template):
             page["title"] = f"第{numerals[min(section_no, len(numerals)) - 1]}部分"
             body.append(page)
             continue
-        kind = CONTENT_CYCLE[cycle_idx % len(CONTENT_CYCLE)]
+        kind = cycle[cycle_idx % len(cycle)]
         cycle_idx += 1
         body.append(_content_page(kind, i + 2))
     brief = {
@@ -633,7 +648,7 @@ def cmd_init(args):
         _fail(f"{brief_path} 已存在；加 --force 覆盖，或换一个 --out")
         return 1
 
-    brief = _make_brief(title, subtitle, pages, theme, template)
+    brief = _make_brief(title, subtitle, pages, theme, template, no_data=bool(getattr(args, "no_data", False)))
     # 契约 §3.2：单份生成产物原子写，覆盖旧简报前先备份
     backup = safeio.atomic_write_json(
         brief_path, brief, backup_suffix=".pre-guide")
@@ -646,9 +661,12 @@ def cmd_init(args):
     print()
     print("这份简报是占位内容，请先逐页替换成真实材料（pages 数组里的 title / body / items / steps）。")
     print()
+    print("替换完成后先执行内容与逻辑体检（清零全部 FAIL 再建页）：")
+    print(f"  python {_quote(_sibling('guide.py'))} lint --out {_quote(outdir)}")
+    print()
     if template:
-        print("下一步（已绑定本地母版，替换内容后直接建页与加动效）：")
-        print(f"  python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief_path)} --template {_quote(os.path.abspath(template))} --out {_quote(deck)}")
+        print("下一步（已绑定本地母版，体检通过后建页与加动效）：")
+        print(f"  python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief_path)} --template {_quote(os.path.abspath(template))} --strict-content --out {_quote(deck)}")
         print(f"  python {_quote(_sibling('morph_first.py'))} --deck {_quote(deck)} --inventory {_quote(os.path.join(outdir, 'build', 'deck_shapes.json'))} --out {_quote(os.path.join(outdir, 'deck_morph_anim.pptx'))} --work {_quote(os.path.join(outdir, 'build', 'morph_first'))}")
     else:
         print("下一步（第 2 步：检索候选模板并交由人工看图确认选定）：")
@@ -657,7 +675,7 @@ def cmd_init(args):
         print(f"  python {_quote(_sibling('template_hub.py'))} fetch --from-search {_quote(os.path.join(search_dir, 'candidates.json'))} --pick <用户确认编号>")
         print()
         print("确认模板后建页与加动效：")
-        print(f"  python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief_path)} --template-id <template_id> --out {_quote(deck)}")
+        print(f"  python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief_path)} --template-id <template_id> --strict-content --out {_quote(deck)}")
         print(f"  python {_quote(_sibling('morph_first.py'))} --deck {_quote(deck)} --inventory {_quote(os.path.join(outdir, 'build', 'deck_shapes.json'))} --out {_quote(os.path.join(outdir, 'deck_morph_anim.pptx'))} --work {_quote(os.path.join(outdir, 'build', 'morph_first'))}")
     return 0
 
@@ -697,6 +715,30 @@ def cmd_outline(args):
     print("确认结构后，编写或初始化简报 brief.json：")
     print(f"  python {_quote(_sibling('guide.py'))} init --out {_quote(outdir)}")
     return 0
+
+
+def cmd_lint(args):
+    import brief_lint
+
+    outdir = os.path.abspath(args.out)
+    brief_path = os.path.abspath(args.brief) if getattr(args, "brief", None) else os.path.join(outdir, "brief.json")
+    if not os.path.isfile(brief_path):
+        _fail(f"找不到简报：{brief_path}")
+        return 1
+    out_json = os.path.join(outdir, "build", "brief_lint.json")
+    argv = ["--brief", brief_path, "--json", out_json]
+    if getattr(args, "facts", None):
+        argv += ["--facts", os.path.abspath(args.facts)]
+    if getattr(args, "allow_terms", None):
+        argv += ["--allow-terms", args.allow_terms]
+    if getattr(args, "strict", False):
+        argv.append("--strict")
+    rc = brief_lint.main(argv)
+    if rc == 0:
+        print(f"[ok] 内容体检报告：{out_json}")
+    else:
+        print(f"请先修正上述内容问题后重跑：python {_quote(_sibling('guide.py'))} lint --out {_quote(outdir)}")
+    return rc
 
 
 # ---------------------------------------------------------------- next
@@ -886,6 +928,27 @@ def cmd_next(args):
     except (OSError, ValueError) as exc:
         _fail(f"brief.json 无法读取或格式错误：{brief}：{exc}")
         return 1
+
+    # Step 1.5 内容与逻辑体检门禁：建页前（或 brief 更新后）先过 brief_lint
+    lint_report = os.path.join(outdir, "build", "brief_lint.json")
+    if not deck or _mtime(brief) > _mtime(deck):
+        lint_cmd = f"python {_quote(_sibling('guide.py'))} lint --out {_quote(outdir)}"
+        if not os.path.exists(lint_report) or _mtime(brief) > _mtime(lint_report):
+            print("下一步（Step 1.5 · 内容与逻辑体检）：建页前先跑 brief_lint 检查标题、黑话与数据溯源")
+            print(f"  {lint_cmd}")
+            return 0
+        try:
+            with open(lint_report, "r", encoding="utf-8-sig") as lfh:
+                lrep = json.load(lfh)
+            l_failed = int(lrep.get("failed", 0))
+        except (OSError, ValueError, TypeError):
+            l_failed = 1
+            lrep = {}
+        if l_failed > 0:
+            codes = ", ".join((lrep.get("summaryByCode") or {}).keys()) or "见报告"
+            print(f"内容体检未通过（fail={l_failed}：{codes}），请先修正 brief.json 后重跑：")
+            print(f"  {lint_cmd}")
+            return 1
     if not deck and not template_id and not template:
         if not os.path.exists(candidates_json):
             query = brief_title or "商务 汇报"
@@ -904,7 +967,7 @@ def cmd_next(args):
         print("拉取后把得到的 templateId 写入 brief.json 或通过 --template-id 传给 build_deck.py。")
         return 0
 
-    build_cmd = f"python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief)} --out {_quote(os.path.join(outdir, 'deck.pptx'))}"
+    build_cmd = f"python {_quote(_sibling('build_deck.py'))} --brief {_quote(brief)} --strict-content --out {_quote(os.path.join(outdir, 'deck.pptx'))}"
     if template_id:
         build_cmd += f" --template-id {_quote(template_id)}"
     elif template:
@@ -1079,6 +1142,14 @@ def main(argv=None):
     p.add_argument("--target-pages", type=int, help="目标页数建议（可选）")
     p.set_defaults(func=cmd_outline)
 
+    p = sub.add_parser("lint", help="Step 1.5：建页前内容与逻辑体检（Action Title / 反黑话 / 反均质 / 数据溯源）")
+    p.add_argument("--out", default="out", help="输出根目录（读取 <out>/brief.json，写入 <out>/build/brief_lint.json）")
+    p.add_argument("--brief", help="可选：显式指定 brief.json 路径")
+    p.add_argument("--facts", help="可选：显式指定 source/data_facts.json 路径")
+    p.add_argument("--allow-terms", help="可选：逗号分隔的放行行业术语")
+    p.add_argument("--strict", action="store_true", help="严格模式：WARN 也视为不通过")
+    p.set_defaults(func=cmd_lint)
+
     p = sub.add_parser("demo", help="用内置示例跑通全链路")
     p.add_argument("--out", default="out/demo")
     p.add_argument("--static-only", action="store_true", help="跨平台静态交付模式（跳过动画写入，COM 记 EXEMPT）")
@@ -1092,6 +1163,7 @@ def main(argv=None):
     p.add_argument("--pages", type=int)
     p.add_argument("--theme", choices=THEMES)
     p.add_argument("--template", help="用现有 .pptx 作为母版")
+    p.add_argument("--no-data", action="store_true", help="无源数据场景：只生成定性版式骨架（不放 kpis/bignumber/table）")
     p.add_argument("--force", action="store_true")
     p.add_argument("-y", "--yes", action="store_true", help="全部用默认值，不交互")
     p.set_defaults(func=cmd_init)

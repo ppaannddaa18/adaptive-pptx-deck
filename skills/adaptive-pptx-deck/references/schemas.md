@@ -24,6 +24,7 @@
 - `slide` 只在「从零生成」时生效；用模板时以模板尺寸为准。
 - `pages` 的长度就是页数，没有固定 12 页。
 - `page_numbers` 默认 true；封面不显示页码。`nav` 默认 true；当全篇 `section` 页 ≥ 2 时，在内容页右上角自动生成 `f_nav` 章节导航。
+- `data_mode`（可选，顶层或单页）：`"sourced"`（默认，要求所有量化数字可溯源至 `source/data_facts.json` 或脚注）或 `"illustrative"`（显式声明为演示/假设测算数字，须在脚注注明口径，配合 `brief_lint.py` 豁免 `UNVERIFIED_NUMBER`）。
 
 ### 页面通用字段
 
@@ -35,7 +36,9 @@
 | `chrome` | （可选，仅 `svg` 页）`"full"`（引擎绘主题报头+页码/脚注）、`"furniture"`（默认，仅补页码/脚注/导航）、`"none"`（完全由 SVG 自主控制） |
 | `svg_file` / `svg` | （仅 `svg` 页）受控 SVG 路径（相对 `brief.json`）或内联 SVG 字符串；编译前强制过 `svg_lint.py`（契约见 `references/svg-contract.md`） |
 | `kicker` | 眉题，自动大写、加字距 |
-| `title` | 标题 |
+| `title` | 标题（正文页须采用 **Action Title 结论句**，回答 So What，详见 `references/content-craft.md`；`cover`/`section`/`agenda`/`closing`/`quote` 除外） |
+| `fact_refs` | （可选）本页引用的 Step 0 事实编号数组（如 `["F001", "T01"]`），用于内容溯源审计 |
+| `data_mode` | （可选）覆盖顶层口径：`"sourced"` 或 `"illustrative"` |
 | `footnote` | 左下角脚注（不参与动画；遇到原生图片背景时自动按左下角亮度反色，也可用 `footnote_color` 显式指定） |
 | `notes` | （可选）演讲者备注纯文本，自动写入该页 `notes_slide` |
 | `nav_label` | （可选，仅 `section` 页）顶栏章节导航 `f_nav` 的简短展示名（如 `"01 现状全景"`），避免多章长标题截断 |
@@ -56,15 +59,15 @@
 | `agenda` | `items[{title, sub}]`（左 4 栏竖排报头；≤5 单列，>5 双列） |
 | `kpis` | `lead`（右 5 栏可选导语）`items[{label, value, unit, note, accent?}]`（1–5 张卡，首卡 hero 1.4 倍宽） |
 | `split` | `chart`/`image` `caption` `image_side` `ratio` `body` `body_heading` `blocks[{h,t}]` `callout` |
-| `process` | `steps[{h,t,icon?}]`（1–4 步，支持离线矢量图标替换步骤序号）`takeaway` |
-| `steps` | `steps[{h,t,icon?}]`（1–4 条，右 8 栏条纹卡片，支持 `icon`）`takeaway`（左 4 栏强调结论） |
+| `process` | `steps[{h,t,icon?,emphasis?}]`（1–4 步，支持离线矢量图标替换步骤序号与主重点 `emphasis: true`）`takeaway` |
+| `steps` | `steps[{h,t,icon?,emphasis?}]`（1–4 条，右 8 栏条纹卡片，支持 `icon` 与主重点 `emphasis: true`）`takeaway`（左 4 栏强调结论） |
 | `compare` | `heads[2]` `highlight`（`a|b`，默认 `b`）`rows[{label?, a, b}]` `native_table?`（设为 `true` 改用原生表格）`takeaway` |
 | `timeline` | `current`（当前进度节点索引 `0..n-1` 或阶段名）`items[{phase, text}]`（≤5，线上阶段名+线下卡片） |
-| `bullets` | `takeaway`（有则左 5 栏结论+右 7 栏；无且 ≥4 条则 2 列卡片）`items[{h,t}]` |
+| `bullets` | `takeaway`（有则左 5 栏结论+右 7 栏；无且 ≥4 条则 2 列卡片）`items[{h?,t,emphasis?}]`（允许无 `h` 短句与主重点 `emphasis: true` 拉开详略） |
 | `closing` | `kicker` `title` `lines[]` `advice` `bg_image` `flip` |
 | `quote` | `quote`（或 `text`/`title`）`attribution`（或 `author`/`subtitle`）`bg_image` |
 | `bignumber` | `title` `kicker` `value` `unit` `label` `text`（或 `body`）`note` `flip` |
-| `grid` | `items[{h/title, t/text, chart?, image?, icon?}]`（1–6 张卡片，无图时支持 `icon` 离线矢量图标） |
+| `grid` | `items[{h/title, t/text, chart?, image?, icon?, emphasis?}]`（1–6 张卡片，无图时支持 `icon` 离线矢量图标与主重点 `emphasis: true`） |
 | `matrix` | `quadrants`（恰好 4 项 `[{h/title, t/text}]`）`x_label` `y_label` `highlight`（`0..3`） |
 | `table` | `headers[]`（或 `columns[]`）`rows[][]` `col_widths[]?` `alignments[]?` `highlight_col?` `highlight_row?` `zebra?` `bordered?` `caption?` `takeaway?`（原生可编辑表格） |
 | `svg` | `svg_file` 或内联 `svg`、`chrome`（`"full"\|"furniture"\|"none"`）；支持 `{{accent}}` 等主题令牌、`<g data-unit="...">` 扁平化与 `<use href="#icon:...">` 矢量图标 |

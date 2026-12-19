@@ -4,6 +4,7 @@
     "subject": "P0+P1 三路混合编排（原生图表/表格 + 矢量图标 + SVG→DrawingML）",
     "author": "adaptive-pptx-deck v4"
   },
+  "data_mode": "illustrative",
   "slide": { "width_pt": 960, "height_pt": 540 },
   "theme": "swiss-modern",
   "chart_render": "native",
@@ -52,7 +53,8 @@
       "title": "三路混合编排与原生可编辑引擎",
       "subtitle": "融合真实母版克隆、原生数据图表/表格、离线矢量图标与受控 SVG 架构图",
       "meta": ["2026-11", "原生 DrawingML", "Morph 优先动效", "四态门禁"],
-      "notes": "封面页：介绍本次融合升级后的三路混合编排能力。"
+      "notes": "封面页：介绍本次融合升级后的三路混合编排能力。",
+      "footnote": "验证样稿数据为模拟值（illustrative）"
     },
     {
       "archetype": "section",
@@ -68,38 +70,39 @@
       "chart": "rev_growth",
       "caption": "注：本图为 PowerPoint 原生簇状柱形图，右键可「编辑数据」调整数值。",
       "blocks": [
-        { "h": "全年增速 32%", "t": "2026 年四季度目标达 31.2 亿元，较上年同期稳步抬升。" },
-        { "h": "100% 主题色同步", "t": "图表系列色、网格线与东亚字体均由 theme.json 自动注入，无默认蓝灰框。" }
+        { "h": "全年增速 32%", "t": "2026 Q4 目标 31.2 亿元，四季稳步抬升。" },
+        { "h": "100% 主题色与中文字体自动同步", "t": "系列色、网格线与东亚字体由 theme.json 直接注入，彻底告别默认蓝灰框和宋体回退。" }
       ],
       "callout": "核心优势：兼顾编辑自由度与出版级配色，且原生图表自动规避 Morph 错配。",
-      "footnote": "数据来源：模拟经营台账（原生图表验证）"
+      "footnote": "数据来源：模拟经营台账（illustrative）"
     },
     {
       "archetype": "grid",
       "kicker": "MIXED RENDERING & ICONS",
-      "title": "多形态图表混排与离线矢量图标卡片",
+      "title": "原生图表与区间带 PNG 自动混排，图标无损编译为矢量",
       "items": [
         {
           "chart": "channel_mix",
-          "h": "渠道结构（原生环形图）",
-          "t": "企业直客与生态伙伴合计贡献 74%，支持右键直接编辑占比。"
+          "h": "直客与伙伴贡献 74% 收入",
+          "t": "原生环形图，右键可直接修改占比数据并实时联动图形。",
+          "emphasis": true
         },
         {
           "chart": "margin_band",
-          "h": "毛利率区间（band 自动回退 PNG）",
-          "t": "含行业参考阴影区间带时自动平滑回退 matplotlib 200dpi 渲染。"
+          "h": "带区间阴影自动回退 PNG",
+          "t": "声明 band 时平滑走 matplotlib 200dpi 透明渲染，不丢参考区间。"
         },
         {
           "icon": "rocket",
-          "h": "矢量图标无损缩放",
-          "t": "内置 80+ 离线 Tabler 风格矢量路径，直接编译为单形状 custGeom。"
+          "h": "80+ 离线矢量图标",
+          "t": "直出单形状 custGeom。"
         }
       ]
     },
     {
       "archetype": "table",
       "kicker": "NATIVE TABLE ARCHETYPE",
-      "title": "核心能力矩阵（PowerPoint 原生可编辑表格）",
+      "title": "融合版 v4 兼顾原生可编辑、低 Token 耗时与全自动动效",
       "headers": ["能力维度", "传统纯图片方案", "旧版引擎", "融合升级版 v4"],
       "rows": [
         ["数据图表编辑", "静态截图不可改", "PNG 位图重跑脚本", "原生工作表直改"],
@@ -124,7 +127,7 @@
       "archetype": "svg",
       "source": "svg",
       "kicker": "CONTROLLED SVG → DRAWINGML",
-      "title": "三路混合编排全景架构（受控 SVG 原生编译）",
+      "title": "三条内容通道统一汇聚到角色名契约与 COM 动效底座",
       "chrome": "full",
       "svg_file": "sample_arch.svg",
       "footnote": "注：本页内容区由 sample_arch.svg 编译为扁平原生矢量，所有形状可直接拖拽编辑。",
@@ -133,12 +136,12 @@
     {
       "archetype": "process",
       "kicker": "VECTOR ICON PROCESS",
-      "title": "四步稳健交付闭环（内置离线矢量图标徽章）",
+      "title": "四步流水线以人工选模和四态校验锁住最终交付质量",
       "steps": [
-        { "icon": "search", "h": "检索选模", "t": "7 大在线原生源并发检索并由人工看图确认母版。" },
-        { "icon": "layers", "h": "三路编排", "t": "叙事页克隆模板、数据页原生图表表格、架构页走 SVG。" },
-        { "icon": "zap", "h": "Morph 动效", "t": "COM 写入 p159 平滑与零点击编排，规避 GraphicFrame 错配。" },
-        { "icon": "shield-check", "h": "四态验收", "t": "inspect_deck 与 morph_audit 双重读回校验，deliverable=true 放行。" }
+        { "icon": "search", "h": "7 源并发检索 + 看图选模", "t": "自动拦截位图模板，必须人工确认编号再拉取。" },
+        { "icon": "layers", "h": "按页智能三路路由", "t": "叙事页克隆真实模板，数据页直出原生图表表格，复杂拓扑页经 svg_lint 扁平编译为原生矢量。" },
+        { "icon": "zap", "h": "Morph 优先编排", "t": "COM 写入 p159 平滑与零点击入场。" },
+        { "icon": "shield-check", "h": "双重读回放行", "t": "inspect_deck 与 morph_audit 同绿才交付。" }
       ],
       "takeaway": "每步徽章图标均为原生 <a:custGeom> 矢量，自动跟随卡片逻辑单元同拍入场。"
     },

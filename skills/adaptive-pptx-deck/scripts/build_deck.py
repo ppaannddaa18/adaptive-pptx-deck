@@ -577,13 +577,53 @@ def add_furniture(ctx, page, index, total, sections=None):
                  align="right", fit=True)
 
 
+def _run_content_lint(brief, brief_path, *, strict=False, facts_path=None, allow_terms=None):
+    """运行内容与逻辑体检；默认只输出摘要，--strict-content 时有 FAIL 直接阻断建页。"""
+    import brief_lint
+
+    brief_dir = os.path.dirname(os.path.abspath(brief_path))
+    report = brief_lint.lint_brief(
+        brief,
+        facts_path=facts_path,
+        allow_terms=allow_terms,
+        strict=False,
+        brief_dir=brief_dir,
+    )
+    if report["failed"] > 0 or report["warned"] > 0:
+        for line in brief_lint.format_report_lines(report, max_items=12):
+            print(line)
+        if strict and report["failed"] > 0:
+            raise SystemExit(
+                f"内容质量门禁未通过（--strict-content）：fail={report['failed']} "
+                f"warn={report['warned']}；请修复 brief.json 后重跑（详见 scripts/brief_lint.py）。"
+            )
+    elif strict:
+        print(f"[brief-lint] PASS: fail=0 warn=0 pages={report['pageCount']}")
+    return {
+        "ok": report["ok"],
+        "failed": report["failed"],
+        "warned": report["warned"],
+        "summaryByCode": report["summaryByCode"],
+    }
+
+
 def build(brief_path, out_path, template=None, theme_override=None, pages_filter=None,
-          template_id=None, template_home=None, clone_engine="ooxml", brand_theme=None):
+          template_id=None, template_home=None, clone_engine="ooxml", brand_theme=None,
+          strict_content=False, skip_content_lint=False, facts_path=None, allow_terms=None):
     # 本次 build 独占一份记录：二次 build 不会带出上一次的旧告警。
     warning_log = WarningLog()
     if not os.path.exists(brief_path):
         raise SystemExit(f"简报不存在：{os.path.abspath(brief_path)}")
     brief = load_json(brief_path)
+    content_lint_summary = None
+    if not skip_content_lint and (strict_content or not pages_filter):
+        content_lint_summary = _run_content_lint(
+            brief,
+            brief_path,
+            strict=strict_content,
+            facts_path=facts_path,
+            allow_terms=allow_terms,
+        )
     effective_tid = template_id or brief.get("templateId")
     effective_brand = brand_theme or brief.get("brandTheme")
     if effective_tid and not template:
@@ -597,6 +637,7 @@ def build(brief_path, out_path, template=None, theme_override=None, pages_filter
             brand_theme=effective_brand,
             pages_filter=pages_filter,
             clone_engine=clone_engine,
+            content_lint=content_lint_summary,
         )
     if effective_brand:
         theme_override = effective_brand
@@ -788,6 +829,8 @@ def build(brief_path, out_path, template=None, theme_override=None, pages_filter
         "degraded": warning_log.degraded,
         "slides": [],
     }
+    if content_lint_summary is not None:
+        inventory["contentLint"] = content_lint_summary
     page_area = units.page_area_in2(W, H)
     for index, slide in enumerate(prs.slides, 1):
         shapes = []
@@ -850,6 +893,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--theme", help="主题名（assets/themes 下）或主题 JSON 路径")
     ap.add_argument("--brand-theme", help="Brand/Layout 解耦：在绑定 --template-id 的同时覆写为指定品牌主题名或 JSON")
     ap.add_argument("--pages", help="只生成指定页，如 1,2,5（调试用）")
+    ap.add_argument("--strict-content", action="store_true",
+                    help="建页前强制通过 brief_lint 内容质量门禁（存在 FAIL 直接阻断建页）")
+    ap.add_argument("--skip-content-lint", action="store_true",
+                    help="跳过建页时的内容质量提示（仅调试/单页快速预览时使用）")
+    ap.add_argument("--facts", help="可选：传给 brief_lint 的 source/data_facts.json 路径")
+    ap.add_argument("--allow-terms", help="可选：逗号分隔的放行行业术语，透传给 brief_lint")
     args = ap.parse_args(argv)
     if args.pages is not None:
         pages = [x.strip() for x in args.pages.split(",") if x.strip()]
@@ -858,6 +907,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     else:
         pages = None
+    allow_terms = [t.strip() for t in (args.allow_terms or "").split(",") if t.strip()]
     try:
         build(
             args.brief,
@@ -869,6 +919,10 @@ def main(argv: list[str] | None = None) -> int:
             template_home=args.template_home,
             clone_engine=args.clone_engine,
             brand_theme=args.brand_theme,
+            strict_content=args.strict_content,
+            skip_content_lint=args.skip_content_lint,
+            facts_path=args.facts,
+            allow_terms=allow_terms,
         )
     except SystemExit as exc:  # build 用 SystemExit 报告显式输入/主题错误
         message = exc.code if isinstance(exc.code, str) else str(exc.code or "")

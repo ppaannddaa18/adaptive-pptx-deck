@@ -549,13 +549,24 @@ def process(ctx, page):
             add_rect(ctx.slide, ctx.box(x - gap / 2, content_top, 0.0014, rem_h * 0.66),
                      ctx.theme, fill=_c(ctx, "hair"), name=f"k_vsep{i}")
 
-        add_text(ctx.slide, ctx.box(x, content_top, cw, 0.068),
+        is_emph = isinstance(step, dict) and bool(step.get("emphasis"))
+        pad_e = 0.012 if is_emph else 0.0
+        if is_emph:
+            add_rect(ctx.slide, ctx.box(x, content_top - 0.014, cw, rem_h + 0.014), ctx.theme,
+                     fill=_c(ctx, "panel_hi"), opacity=0.72 if not _is_dark(ctx) else 0.85,
+                     radius=float(ctx.geo("radius") or 0), name=f"r_card{i}")
+            add_rect(ctx.slide, ctx.box(x, content_top - 0.014, cw, 0.0046), ctx.theme,
+                     fill=_c(ctx, "accent"), name=f"k_accent{i}")
+
+        add_text(ctx.slide, ctx.box(x + pad_e, content_top, cw - 2 * pad_e, 0.068),
                  _item_head(step), ctx.theme, name=f"b_h{i}",
-                 size=_ts(ctx, "h") * 1.24, bold=True, anchor="top",
-                 font="head", fit=True)
-        add_text(ctx.slide, ctx.box(x, content_top + 0.082, cw, rem_h - 0.082),
+                 size=_ts(ctx, "h") * 1.24,
+                 color=_c(ctx, "accent") if is_emph else _c(ctx, "text"),
+                 bold=True, anchor="top", font="head", fit=True)
+        add_text(ctx.slide, ctx.box(x + pad_e, content_top + 0.082, cw - 2 * pad_e, rem_h - 0.082),
                  _item_body(step), ctx.theme, name=f"b_t{i}",
-                 size=_ts(ctx, "body") * 0.92, color=_c(ctx, "muted"),
+                 size=_ts(ctx, "body") * 0.92,
+                 color=_c(ctx, "text") if is_emph else _c(ctx, "muted"),
                  line_spacing=1.44, fit=True)
 
     if take:
@@ -604,12 +615,21 @@ def steps(ctx, page):
 
     for i, item in enumerate(items):
         y = y0 + i * row_h
+        is_emph = isinstance(item, dict) and bool(item.get("emphasis"))
         # 顶边/行间极细台账线
-        add_rect(ctx.slide, ctx.box(rx, y, rw, 0.0028 if i == 0 else 0.0014), ctx.theme,
-                 fill=_c(ctx, "text") if (i == 0 and dialect == "swiss") else _c(ctx, "hair"),
+        add_rect(ctx.slide, ctx.box(rx, y, rw, 0.0028 if (i == 0 or is_emph) else 0.0014), ctx.theme,
+                 fill=_c(ctx, "accent") if is_emph else (
+                     _c(ctx, "text") if (i == 0 and dialect == "swiss") else _c(ctx, "hair")
+                 ),
                  name=f"k_sep{i}")
-        # 仅偶数行给极轻底纹（零阴影、零外框）
-        if i % 2 == 1:
+        # 主重点条目（emphasis=true）给强调浅底+左竖条，否则仅偶数行轻底纹
+        if is_emph:
+            add_rect(ctx.slide, ctx.box(rx, y + 0.003, rw, row_h - 0.006), ctx.theme,
+                     fill=_c(ctx, "panel_hi"), opacity=0.82 if not _is_dark(ctx) else 0.90,
+                     name=f"r_card{i}")
+            add_rect(ctx.slide, ctx.box(rx, y + 0.003, 0.0055, row_h - 0.006), ctx.theme,
+                     fill=_c(ctx, "accent"), name=f"k_accent{i}")
+        elif i % 2 == 1:
             add_rect(ctx.slide, ctx.box(rx, y + 0.002, rw, row_h - 0.004), ctx.theme,
                      fill=_c(ctx, "panel_hi"), opacity=0.45 if not _is_dark(ctx) else 0.55,
                      name=f"r_card{i}")
@@ -633,10 +653,12 @@ def steps(ctx, page):
         bw = (rx + rw - 0.014) - bx
         add_text(ctx.slide, ctx.box(hx, y + 0.012, hw, row_h - 0.024),
                  _item_head(item), ctx.theme, name=f"b_h{i}",
-                 size=_ts(ctx, "h") * 1.04, bold=True, anchor="middle", fit=True)
+                 size=_ts(ctx, "h") * (1.08 if is_emph else 1.04),
+                 color=_c(ctx, "accent") if is_emph else _c(ctx, "text"),
+                 bold=True, anchor="middle", fit=True)
         add_text(ctx.slide, ctx.box(bx, y + 0.012, bw, row_h - 0.024),
                  _item_body(item), ctx.theme, name=f"b_t{i}",
-                 size=_ts(ctx, "body"), color=_c(ctx, "muted"),
+                 size=_ts(ctx, "body"), color=_c(ctx, "text") if is_emph else _c(ctx, "muted"),
                  anchor="middle", line_spacing=1.30, fit=True)
 
 
@@ -949,10 +971,18 @@ def bullets(ctx, page):
         total_h = step * len(items)
         y = max(0.06, 0.06 + (avail - total_h) * 0.42)
         for i, item in enumerate(items):
+            is_emph = isinstance(item, dict) and bool(item.get("emphasis"))
             if i > 0:
                 add_rect(ctx.slide, ctx.box(rx, y - 0.018, rw, 0.0014), ctx.theme,
                          fill=_c(ctx, "hair"), name=f"k_sep{i}")
-            add_text(ctx.slide, ctx.box(rx, y, 0.056, 0.062), f"{i + 1:02d}",
+            pad_e = 0.014 if is_emph else 0.0
+            if is_emph:
+                add_rect(ctx.slide, ctx.box(rx, y - 0.010, rw, step - 0.014), ctx.theme,
+                         fill=_c(ctx, "panel_hi"), opacity=0.72 if not _is_dark(ctx) else 0.85,
+                         radius=float(ctx.geo("radius") or 0), name=f"r_card{i}")
+                add_rect(ctx.slide, ctx.box(rx, y - 0.010, 0.006, step - 0.014), ctx.theme,
+                         fill=_c(ctx, "accent"), name=f"k_accent{i}")
+            add_text(ctx.slide, ctx.box(rx + pad_e, y, 0.056, 0.062), f"{i + 1:02d}",
                      ctx.theme, name=f"n_idx{i}", size=_ts(ctx, "index") * 1.12,
                      color=_c(ctx, "accent"), bold=True, anchor="top", fit=False, font="num")
             ih = _item_head(item)
@@ -960,12 +990,14 @@ def bullets(ctx, page):
             head_h = min(0.050, step * 0.36) if ih else 0.0
             body_h = step - head_h - 0.024
             if ih:
-                add_text(ctx.slide, ctx.box(rx + 0.062, y + 0.004, rw - 0.062, head_h),
-                         ih, ctx.theme, name=f"b_h{i}", size=_ts(ctx, "h") * 1.14,
+                add_text(ctx.slide, ctx.box(rx + pad_e + 0.062, y + 0.004, rw - pad_e * 2 - 0.062, head_h),
+                         ih, ctx.theme, name=f"b_h{i}", size=_ts(ctx, "h") * (1.16 if is_emph else 1.14),
+                         color=_c(ctx, "accent") if is_emph else _c(ctx, "text"),
                          bold=True, anchor="top", fit=True)
-            add_text(ctx.slide, ctx.box(rx + 0.062, y + head_h + 0.006, rw - 0.062, body_h),
+            add_text(ctx.slide, ctx.box(rx + pad_e + 0.062, y + head_h + 0.006, rw - pad_e * 2 - 0.062, body_h),
                      ib, ctx.theme, name=f"b_t{i}", size=_ts(ctx, "body") * 1.06,
-                     color=_c(ctx, "muted"), line_spacing=1.38, fit=True)
+                     color=_c(ctx, "text") if is_emph else _c(ctx, "muted"),
+                     line_spacing=1.38, fit=True)
             y += step
         return
 
@@ -985,33 +1017,51 @@ def bullets(ctx, page):
             col, row = i % 2, i // 2
             x = col * (cw + cgap)
             y = y0 + row * (ch + rgap)
-            add_rect(ctx.slide, ctx.box(x, y, cw, 0.0028 if dialect == "swiss" else 0.0018),
-                     ctx.theme, fill=_c(ctx, "text") if dialect == "swiss" else _c(ctx, "hair"),
+            is_emph = isinstance(item, dict) and bool(item.get("emphasis"))
+            pad_e = 0.012 if is_emph else 0.0
+            if is_emph:
+                add_rect(ctx.slide, ctx.box(x, y, cw, ch), ctx.theme,
+                         fill=_c(ctx, "panel_hi"), opacity=0.68 if not _is_dark(ctx) else 0.85,
+                         radius=float(ctx.geo("radius") or 0), name=f"r_card{i}")
+            add_rect(ctx.slide, ctx.box(x, y, cw, 0.0046 if is_emph else (0.0028 if dialect == "swiss" else 0.0018)),
+                     ctx.theme, fill=_c(ctx, "accent") if is_emph else (
+                         _c(ctx, "text") if dialect == "swiss" else _c(ctx, "hair")
+                     ),
                      name=f"k_accent{i}")
-            add_text(ctx.slide, ctx.box(x, y + 0.016, 0.048, 0.052),
+            add_text(ctx.slide, ctx.box(x + pad_e, y + 0.016, 0.048, 0.052),
                      f"{i + 1:02d}", ctx.theme, name=f"n_idx{i}",
                      size=_ts(ctx, "index") * 0.90, color=_c(ctx, "accent"),
                      bold=True, anchor="top", fit=False, font="num")
             ih = _item_head(item)
             ib = _item_body(item)
             if ih:
-                add_text(ctx.slide, ctx.box(x + 0.054, y + 0.018, cw - 0.054, 0.048),
+                add_text(ctx.slide, ctx.box(x + pad_e + 0.054, y + 0.018, cw - pad_e * 2 - 0.054, 0.048),
                          ih, ctx.theme, name=f"b_h{i}", size=_ts(ctx, "h") * 1.06,
+                         color=_c(ctx, "accent") if is_emph else _c(ctx, "text"),
                          bold=True, anchor="top", fit=True)
             body_y = y + (0.072 if ih else 0.020)
-            add_text(ctx.slide, ctx.box(x + 0.054, body_y, cw - 0.054, y + ch - body_y - 0.010),
+            add_text(ctx.slide, ctx.box(x + pad_e + 0.054, body_y, cw - pad_e * 2 - 0.054, y + ch - body_y - 0.010),
                      ib, ctx.theme, name=f"b_t{i}", size=_ts(ctx, "body"),
-                     color=_c(ctx, "muted"), line_spacing=1.32, fit=True)
+                     color=_c(ctx, "text") if is_emph else _c(ctx, "muted"),
+                     line_spacing=1.32, fit=True)
     else:
         step = min(0.205, (bottom - y0) / len(items))
         if step < 0.07:
             raise SystemExit(f"bullets 页放不下 {len(items)} 条内容；请拆页或精简条目。")
         y = y0 + max(0.0, ((bottom - y0) - step * len(items)) * 0.25)
         for i, item in enumerate(items):
+            is_emph = isinstance(item, dict) and bool(item.get("emphasis"))
             if i > 0:
                 add_rect(ctx.slide, ctx.box(0.0, y - 0.012, 1.0, 0.0014), ctx.theme,
                          fill=_c(ctx, "hair"), name=f"k_sep{i}")
-            add_text(ctx.slide, ctx.box(0.0, y, 0.056, 0.06), f"{i + 1:02d}",
+            pad_e = 0.016 if is_emph else 0.0
+            if is_emph:
+                add_rect(ctx.slide, ctx.box(0.0, y - 0.008, 1.0, step - 0.010), ctx.theme,
+                         fill=_c(ctx, "panel_hi"), opacity=0.68 if not _is_dark(ctx) else 0.85,
+                         radius=float(ctx.geo("radius") or 0), name=f"r_card{i}")
+                add_rect(ctx.slide, ctx.box(0.0, y - 0.008, 0.006, step - 0.010), ctx.theme,
+                         fill=_c(ctx, "accent"), name=f"k_accent{i}")
+            add_text(ctx.slide, ctx.box(pad_e, y, 0.056, 0.06), f"{i + 1:02d}",
                      ctx.theme, name=f"n_idx{i}", size=_ts(ctx, "index"),
                      color=_c(ctx, "accent"), bold=True, anchor="top", fit=False, font="num")
             ih = _item_head(item)
@@ -1019,12 +1069,14 @@ def bullets(ctx, page):
             head_h = min(0.048, step * 0.36) if ih else 0.0
             body_h = step - head_h - 0.018
             if ih:
-                add_text(ctx.slide, ctx.box(0.064, y + 0.003, 0.936, head_h), ih,
-                         ctx.theme, name=f"b_h{i}", size=_ts(ctx, "h"), bold=True,
-                         anchor="top", fit=True)
-            add_text(ctx.slide, ctx.box(0.064, y + head_h + 0.004, 0.936, body_h),
+                add_text(ctx.slide, ctx.box(pad_e + 0.064, y + 0.003, 0.936 - pad_e * 2, head_h), ih,
+                         ctx.theme, name=f"b_h{i}", size=_ts(ctx, "h"),
+                         color=_c(ctx, "accent") if is_emph else _c(ctx, "text"),
+                         bold=True, anchor="top", fit=True)
+            add_text(ctx.slide, ctx.box(pad_e + 0.064, y + head_h + 0.004, 0.936 - pad_e * 2, body_h),
                      ib, ctx.theme, name=f"b_t{i}", size=_ts(ctx, "body"),
-                     color=_c(ctx, "muted"), line_spacing=1.34, fit=True)
+                     color=_c(ctx, "text") if is_emph else _c(ctx, "muted"),
+                     line_spacing=1.34, fit=True)
             y += step
 
 
@@ -1052,27 +1104,44 @@ def grid(ctx, page):
         row = i // cols
         x = col * (cw + cgap)
         y = y0 + row * (ch + rgap)
+        is_emph = isinstance(item, dict) and bool(item.get("emphasis"))
 
-        # 按方言决定容器形态（零顶边小眉毛！）
+        # 按方言决定容器形态（主重点卡 emphasis=true 获得明确视觉权重）
         if dialect == "swiss":
-            # 瑞士开放分栏：无封闭框，仅栏间细纵线
             if col > 0:
                 add_rect(ctx.slide, ctx.box(x - cgap / 2, y + 0.01, 0.0014, ch - 0.04),
                          ctx.theme, fill=_c(ctx, "hair"), name=f"k_vsep{i}")
-            pad_x = 0.004
+            if is_emph:
+                add_rect(ctx.slide, ctx.box(x, y, cw, ch), ctx.theme,
+                         fill=_c(ctx, "panel_hi"), opacity=0.72, name=f"r_card{i}")
+                add_rect(ctx.slide, ctx.box(x, y, cw, 0.0048), ctx.theme,
+                         fill=_c(ctx, "accent"), name=f"k_accent{i}")
+                pad_x = 0.012
+            else:
+                pad_x = 0.004
         elif dialect == "academic":
-            # 学术期刊：纯纸面细线分栏
             if col > 0:
                 add_rect(ctx.slide, ctx.box(x - cgap / 2, y + 0.01, 0.0014, ch - 0.04),
                          ctx.theme, fill=_c(ctx, "hair"), name=f"k_vsep{i}")
-            pad_x = 0.006
+            if is_emph:
+                add_rect(ctx.slide, ctx.box(x, y, cw, ch), ctx.theme,
+                         fill=_c(ctx, "panel_hi"), opacity=0.75, name=f"r_card{i}")
+                add_rect(ctx.slide, ctx.box(x, y, cw, 0.0042), ctx.theme,
+                         fill=_c(ctx, "accent"), name=f"k_accent{i}")
+                pad_x = 0.012
+            else:
+                pad_x = 0.006
         else:
-            # navy & morandi：精致纯净画卡（紧凑内边距，放大图表占比）
-            _card(ctx, ctx.box(x, y, cw, ch), name=f"r_card{i}")
+            if is_emph:
+                _card(ctx, ctx.box(x, y, cw, ch), name=f"r_card{i}",
+                      fill=_c(ctx, "panel_hi"), line=_c(ctx, "accent"),
+                      width=1.4, line_opacity=0.85)
+            else:
+                _card(ctx, ctx.box(x, y, cw, ch), name=f"r_card{i}")
             pad_x = 0.012
 
         has_fig = isinstance(item, dict) and bool(item.get("chart") or ("image" in item))
-        inner_y = y + (0.010 if dialect in ("swiss", "academic") else 0.016)
+        inner_y = y + (0.010 if (dialect in ("swiss", "academic") and not is_emph) else 0.016)
         if has_fig:
             fig_h = ch * (0.63 if rows == 1 else 0.48)
             _figure(ctx, item, (x + pad_x, inner_y, cw - 2 * pad_x, fig_h), name=f"c_fig{i}")
@@ -1091,13 +1160,15 @@ def grid(ctx, page):
         if head_txt:
             add_text(ctx.slide, ctx.box(x + pad_x, inner_y, cw - 2 * pad_x, 0.050),
                      head_txt, ctx.theme, name=f"b_h{i}", size=_ts(ctx, "h") * 1.06,
+                     color=_c(ctx, "accent") if is_emph else _c(ctx, "text"),
                      bold=True, anchor="top", font="head", fit=True)
             inner_y += 0.052
         if body_txt:
             rem_h = max(0.04, y + ch - inner_y - 0.012)
             add_text(ctx.slide, ctx.box(x + pad_x, inner_y, cw - 2 * pad_x, rem_h),
                      body_txt, ctx.theme, name=f"b_t{i}", size=_ts(ctx, "body") * 0.98,
-                     color=_c(ctx, "muted"), line_spacing=1.34, fit=True)
+                     color=_c(ctx, "text") if is_emph else _c(ctx, "muted"),
+                     line_spacing=1.34, fit=True)
 
 
 def matrix(ctx, page):

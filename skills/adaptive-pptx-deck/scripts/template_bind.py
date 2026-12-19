@@ -128,6 +128,12 @@ def _page_has_chart(page: dict[str, Any]) -> bool:
         val = page.get(key)
         if isinstance(val, dict) and val.get("chart"):
             return True
+    for key in ("items", "cards", "blocks"):
+        arr = page.get(key)
+        if isinstance(arr, list):
+            for it in arr:
+                if isinstance(it, dict) and it.get("chart"):
+                    return True
     return False
 
 
@@ -295,7 +301,7 @@ def _pick_template_slide(
     fallback_order = KIND_FALLBACKS.get(kind, (kind, "bullets"))
     struct_items = _extract_structured_items(page)
     body_count = len(struct_items)
-    has_structured_pairs = any(it["head"] and it["body"] for it in struct_items)
+    all_structured_pairs = bool(struct_items) and all(it["head"] and it["body"] for it in struct_items)
 
     def _score_candidate(s: dict[str, Any], rank_idx: int) -> float:
         score = 100.0 - rank_idx * 18.0
@@ -317,8 +323,8 @@ def _pick_template_slide(
             score -= abs(cap_slots - body_count) * 4.5
             if cap_slots == 0 and kind not in ("cover", "section", "closing", "quote", "bignumber"):
                 score -= 25.0
-        if has_structured_pairs and s.get("hasPairedItems"):
-            score += 10.0
+        if all_structured_pairs and s.get("hasPairedItems"):
+            score += 4.0
 
         sno = int(s["slide"])
         score -= used_counts[sno] * 7.0
@@ -356,6 +362,40 @@ def _estimate_lines(text: str, font_pt: float, box_w_pt: float) -> int:
     return max(1, total)
 
 
+def _title_vertical_headroom_pt(
+    title_shape,
+    all_leaves: list[tuple[tuple[int, ...], Any, tuple[float, float, float, float]]],
+    slide_w_pt: float,
+    slide_h_pt: float,
+) -> float:
+    """计算标题文本框正下方在不碰撞任何非背景元素前提下可安全下扩的高度（pt）。"""
+    # 仅允许对顶层 spTree 形状扩展高度，避免 GroupShape 内子形状受组缩放矩阵影响而变形
+    parent_el = title_shape._element.getparent()
+    if parent_el is None or not str(parent_el.tag).endswith("}spTree"):
+        return 0.0
+    tx, ty, tw, th = template_index._shape_box_pt(title_shape)
+    if tw <= 10.0 or th <= 5.0:
+        return 0.0
+    t_bottom = ty + th
+    slide_area = max(1.0, slide_w_pt * slide_h_pt)
+    # 兼顾顶部标题（≤42% 页高）与封面/章节居中标题（底边下方仍可安全扩展）
+    min_below_y = min(slide_h_pt - 24.0, max(slide_h_pt * 0.42, t_bottom + 64.0))
+    for _path, sh, box in all_leaves:
+        if sh is title_shape:
+            continue
+        bx, by, bw, bh = box
+        if bw <= 2.0 or bh <= 2.0:
+            continue
+        # 跳过占画布 >= 65% 的背景底板/全屏遮罩
+        if (bw * bh) / slide_area >= 0.65:
+            continue
+        # 水平有重叠且位于标题底边下方
+        if bx < (tx + tw - 2.0) and (bx + bw) > (tx + 2.0) and by >= (t_bottom - 2.0):
+            if by < min_below_y:
+                min_below_y = by
+    return max(0.0, min_below_y - t_bottom - 6.0)
+
+
 def _fill_text_shape(
     shape,
     text: str,
@@ -363,6 +403,7 @@ def _fill_text_shape(
     *,
     is_title: bool = False,
     min_pt: float | None = None,
+    max_expand_pt: float = 0.0,
 ) -> bool:
     """向模板文本框回填内容；返回 True 表示溢出（即便缩到最小字号也装不下）。"""
     tf = shape.text_frame
@@ -371,7 +412,7 @@ def _fill_text_shape(
     box_h = (shape.height or 0) / PT_EMU
 
     base_pt = template_index._max_font_pt(shape) or (28.0 if is_title else 14.0)
-    floor_pt = float(min_pt if min_pt is not None else (15.0 if is_title else 9.5))
+    floor_pt = float(min_pt if min_pt is not None else (14.0 if is_title else 9.5))
     cjk_font = (theme.get("fonts") or {}).get("head_cjk" if is_title else "cjk") or "Noto Sans SC"
 
     is_vert = template_index._is_vertical_text(shape)
@@ -389,8 +430,23 @@ def _fill_text_shape(
                 break
             chosen_pt = round(max(floor_pt, chosen_pt - 1.5), 1)
         final_lines = _estimate_lines(text, chosen_pt, line_span)
-        if final_lines * chosen_pt * line_h_factor > usable_stack * 1.22:
-            overflow = True
+        needed_h = final_lines * chosen_pt * line_h_factor
+        if needed_h > usable_stack * 1.22:
+            # 针对中文双行 Action Title：若正下方有安全净空，温和下扩标题框避免被迫砍结论或整页回退
+            if is_title and not is_vert and max_expand_pt > 4.0:
+                cap_h = min(box_h + max_expand_pt, max(box_h * 2.15, box_h + 44.0))
+                req_h = needed_h + 6.0
+                if req_h <= cap_h * 1.05:
+                    new_h = min(cap_h, req_h)
+                    try:
+                        shape.height = int(round(new_h * PT_EMU))
+                        overflow = False
+                    except Exception:
+                        overflow = True
+                else:
+                    overflow = True
+            else:
+                overflow = True
 
     template_pPr = None
     template_rPr = None
@@ -609,11 +665,37 @@ def _copy_bg_element_with_rels(src_part, src_bg_el, dst_slide) -> bytes | None:
     return img_blob
 
 
-def _pick_template_content_bg_source(prs: Presentation, idx_data: dict[str, Any]):
+def _bg_element_luma(part, bg_el) -> float | None:
+    """估算 <p:bg> 的感知亮度（0–255），防止把深色强调页底色误拷给浅色引擎页（反之亦然）。"""
+    if bg_el is None:
+        return None
+    srgb = bg_el.find(".//" + qn("a:solidFill") + "/" + qn("a:srgbClr"))
+    if srgb is not None and srgb.get("val"):
+        return deckkit.hex_luma(srgb.get("val"))
+    grad_stops = bg_el.findall(".//" + qn("a:gradFill") + "//" + qn("a:srgbClr"))
+    if grad_stops:
+        lumas = [deckkit.hex_luma(el.get("val")) for el in grad_stops if el.get("val")]
+        if lumas:
+            return sum(lumas) / len(lumas)
+    blip = bg_el.find(".//" + qn("a:blipFill") + "/" + qn("a:blip"))
+    if blip is not None:
+        rid = blip.get(qn("r:embed"))
+        rel = part.rels.get(rid) if rid else None
+        blob = getattr(getattr(rel, "target_part", None), "blob", None)
+        if blob:
+            return deckkit.sample_region_luma(blob, (0.1, 0.1, 0.8, 0.8))
+    return None
+
+
+def _pick_template_content_bg_source(prs: Presentation, idx_data: dict[str, Any], theme: dict[str, Any] | None = None):
     """从原模板中挑选最干净的内容页（或其版式）作为引擎页的底纹来源。
 
-    返回 ``(src_part, bg_el)``；若模板仅纯色底或无可复用 ``<p:bg>``，返回 ``(None, None)``。
+    返回 ``(src_part, bg_el)``；仅复用与 ``theme.colors.bg`` 明暗极性一致的纹理/渐变底图，
+    绝不把模板中偶发的深色强调页纯色底误拷给浅色主题引擎页（反之亦然）。
     """
+    target_bg_luma = deckkit.hex_luma(((theme or {}).get("colors") or {}).get("bg", "FFFFFF")) if theme else None
+    target_is_dark = (target_bg_luma < 128.0) if target_bg_luma is not None else None
+
     slides_meta = list(idx_data.get("slides") or [])
     preferred_kinds = ("bullets", "content", "split", "process", "steps", "kpis", "agenda")
     ordered_snos: list[int] = []
@@ -626,7 +708,7 @@ def _pick_template_content_bg_source(prs: Presentation, idx_data: dict[str, Any]
         if sno and sno not in ordered_snos and sm.get("kind") not in ("cover", "closing", "aux") and not sm.get("isAuxiliary"):
             ordered_snos.append(sno)
 
-    # 第一轮：优先找含图片/渐变的 <p:bg>（模板真正有视觉花纹的底图）
+    # 第一轮：优先找与主题明暗极性一致的图片/渐变底纹 <p:bg>
     fallback_solid = None
     for sno in ordered_snos:
         if sno < 1 or sno > len(prs.slides):
@@ -643,7 +725,11 @@ def _pick_template_content_bg_source(prs: Presentation, idx_data: dict[str, Any]
                 continue
             if bg.find(".//" + qn("a:blipFill")) is not None or bg.find(".//" + qn("a:gradFill")) is not None:
                 return part, bg
-            if fallback_solid is None:
+            cand_luma = _bg_element_luma(part, bg)
+            if target_is_dark is not None and cand_luma is not None:
+                if (cand_luma < 128.0) != target_is_dark:
+                    continue
+            if fallback_solid is None and (target_bg_luma is None or (cand_luma is not None and abs(cand_luma - target_bg_luma) <= 45.0)):
                 fallback_solid = (part, bg)
     return fallback_solid or (None, None)
 
@@ -876,6 +962,8 @@ def _bind_cloned_slide(
     page_no: int,
     brief_page: int,
     total_pages: int,
+    slide_w_pt: float = 960.0,
+    slide_h_pt: float = 540.0,
 ) -> tuple[bool, str]:
     """把 brief 的一页内容填进克隆出的模板页；返回 (overflow_fallback, reason)。"""
     by_path, all_leaves = _build_shape_lookup(slide)
@@ -940,7 +1028,8 @@ def _bind_cloned_slide(
             continue
         if role == "title":
             if title_txt:
-                if _fill_text_shape(sh, title_txt, theme, is_title=True, min_pt=16.0):
+                headroom = _title_vertical_headroom_pt(sh, all_leaves, slide_w_pt, slide_h_pt)
+                if _fill_text_shape(sh, title_txt, theme, is_title=True, min_pt=14.0, max_expand_pt=headroom):
                     overflow_hit = True
                     overflow_detail = f"title({slot.get('shape')})"
             else:
@@ -1346,6 +1435,7 @@ def build_hybrid(
     brand_theme: str | None = None,
     pages_filter: list[str] | None = None,
     clone_engine: str = "ooxml",
+    content_lint: dict[str, Any] | None = None,
 ) -> str:
     """方案 B 混合编排构建入口，供 ``build_deck.py --template-id`` 调用。"""
     import build_deck
@@ -1523,9 +1613,9 @@ def build_hybrid(
     )
     if clone_engine == "com" and com_temp:
         tpl_bg_prs = Presentation(tpl_pptx)
-        tpl_bg_part, tpl_bg_el = _pick_template_content_bg_source(tpl_bg_prs, idx_data)
+        tpl_bg_part, tpl_bg_el = _pick_template_content_bg_source(tpl_bg_prs, idx_data, theme=theme)
     else:
-        tpl_bg_part, tpl_bg_el = _pick_template_content_bg_source(prs, idx_data)
+        tpl_bg_part, tpl_bg_el = _pick_template_content_bg_source(prs, idx_data, theme=theme)
 
     def _draw_engine_slide(page: dict[str, Any], kind: str, out_page: int, brief_page_no: int):
         slide = prs.slides.add_slide(eng_layout)
@@ -1603,6 +1693,7 @@ def build_hybrid(
             overflow, detail = _bind_cloned_slide(
                 slide, smeta, page, theme, brief_dir, build_dir,
                 warning_log, out_page, brief_page_no, total_pages,
+                slide_w_pt=W, slide_h_pt=H,
             )
             if overflow:
                 cur_idx0 = (com_cursor - 1) if (clone_engine == "com" and com_temp) else (len(prs.slides) - 1)
@@ -1698,6 +1789,8 @@ def build_hybrid(
         "degraded": warning_log.degraded,
         "slides": [],
     }
+    if content_lint is not None:
+        inventory["contentLint"] = content_lint
 
     for rec in rendered_records:
         out_page = rec["outPage"]

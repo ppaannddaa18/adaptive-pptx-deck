@@ -37,16 +37,21 @@ jobs:
       - name: Syntax check all Python scripts
         run: python -m compileall -q skills/adaptive-pptx-deck/scripts
 
-      - name: Lint built-in themes and sample SVG
+      - name: Lint built-in themes, sample SVG, and sample briefs
         run: |
           python skills/adaptive-pptx-deck/scripts/theme_lint.py --all
           python skills/adaptive-pptx-deck/scripts/svg_lint.py --svg skills/adaptive-pptx-deck/assets/sample_arch.svg
+          python skills/adaptive-pptx-deck/scripts/brief_lint.py --strict --brief skills/adaptive-pptx-deck/assets/brief.sample.json
+          python skills/adaptive-pptx-deck/scripts/brief_lint.py --strict --brief skills/adaptive-pptx-deck/assets/brief.hybrid_v2.sample.json
 
       - name: Run Plan B offline regression suite
         run: python skills/adaptive-pptx-deck/scripts/test_planb_offline.py
 
       - name: Run Audit Regression Suite
         run: python skills/adaptive-pptx-deck/scripts/test_audit_regressions.py
+
+      - name: Run Content Lint & Craft Regression Suite
+        run: python skills/adaptive-pptx-deck/scripts/test_content_lint.py
 
       - name: Offline build + static-only inspect smoke test on sample briefs
         run: |
@@ -60,7 +65,7 @@ jobs:
                   deck = os.path.join(sub, 'deck.pptx')
                   rep = os.path.join(sub, 'inspect.json')
                   subprocess.run([sys.executable, os.path.join(sk, 'scripts', 'build_deck.py'),
-                                  '--brief', os.path.join(sk, 'assets', name), '--out', deck], check=True)
+                                  '--brief', os.path.join(sk, 'assets', name), '--strict-content', '--out', deck], check=True)
                   subprocess.run([sys.executable, os.path.join(sk, 'scripts', 'inspect_deck.py'),
                                   '--deck', deck, '--static-only', '--json', rep], check=True)
                   data = json.load(open(rep, encoding='utf-8'))

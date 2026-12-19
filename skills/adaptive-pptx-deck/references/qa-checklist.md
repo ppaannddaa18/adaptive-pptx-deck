@@ -171,6 +171,14 @@
 - [ ] 坏图与 I/O 失败分开：坏 JPEG → 占位 + 告警；源文件 EACCES/EIO、输出 ENOSPC、
       未知 `RuntimeError` → rc=1
 
+## I. 内容与逻辑（建页前 `brief_lint.py` 必查）
+
+- [ ] `python scripts/brief_lint.py --brief … --json build/brief_lint.json` 退出码 0（`failed == 0`），且审阅全部 `WARN`
+- [ ] **Action Title 结论式标题**：所有正文页（非 `cover`/`section`/`agenda`/`closing`/`quote`）`title` 给出明确判断或结论，无《市场分析》《落地保障》《核心指标》《怎么选》类标签或空疑问
+- [ ] **去 AI 腔与反排比**：无「赋能/抓手/闭环/底层逻辑/协同增效/全方位提升」等黑话（源文档原文术语除外），无「不是 X，而是 Y」与机械三段/四段排比
+- [ ] **反均质化与主次取舍**：无清一色「短标题：30 字解释」齐平填充，重点条目有展开或 `emphasis: true`，无为凑满格子硬编的废话要点
+- [ ] **数据溯源与反幻觉**：所有 KPI、大数字、图表与表格数据均有源文档 `data_facts.json` 台账对应或脚注来源（演示/测算数字已显式标 `"data_mode": "illustrative"` 并在脚注注明），无残留 `[待填]` / `00.0` 占位符
+
 ## 交付物
 
 - [ ] 最终 `.pptx`
