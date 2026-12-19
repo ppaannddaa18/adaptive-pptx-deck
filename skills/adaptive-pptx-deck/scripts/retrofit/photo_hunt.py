@@ -70,12 +70,12 @@ MAX_IMAGE_BYTES = 40 * 1024 * 1024
 
 def api(params, tries=3):
     url = API + "?" + urllib.parse.urlencode(params)
-    raw = net_utils.safe_http_get(
+    raw, _, _ = net_utils.safe_http_get(
         url,
         headers={"User-Agent": UA},
         timeout=40,
         max_bytes=MAX_API_BYTES,
-        retries=max(0, int(tries) - 1),
+        tries=max(1, int(tries)),
     )
     return json.loads(raw.decode("utf-8", "replace"))
 
@@ -123,7 +123,7 @@ def download(url, dest, tries=4):
         headers={"User-Agent": UA},
         timeout=90,
         max_bytes=MAX_IMAGE_BYTES,
-        retries=max(0, int(tries) - 1),
+        tries=max(1, int(tries)),
     )
     time.sleep(0.4)
 
@@ -523,12 +523,12 @@ def _provider_unsplash(queries, top, min_w, *, ratio=None, **_kw):
             "query": q, "per_page": min(30, max(top * 2, top)), "orientation": orient,
         })
         try:
-            raw = net_utils.safe_http_get(
+            raw, _, _ = net_utils.safe_http_get(
                 url,
                 headers={"Authorization": f"Client-ID {key}", "User-Agent": UA},
                 timeout=25,
                 max_bytes=MAX_API_BYTES,
-                retries=2,
+                tries=3,
             )
             data = json.loads(raw.decode("utf-8", "replace"))
         except Exception as exc:
@@ -583,12 +583,12 @@ def _provider_pexels(queries, top, min_w, *, ratio=None, **_kw):
             "query": q, "per_page": min(30, max(top * 2, top)), "orientation": orient,
         })
         try:
-            raw = net_utils.safe_http_get(
+            raw, _, _ = net_utils.safe_http_get(
                 url,
                 headers={"Authorization": key, "User-Agent": UA},
                 timeout=25,
                 max_bytes=MAX_API_BYTES,
-                retries=2,
+                tries=3,
             )
             data = json.loads(raw.decode("utf-8", "replace"))
         except Exception as exc:
